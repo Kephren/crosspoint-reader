@@ -58,6 +58,52 @@ Check [our Devices page](https://crosspointreader.com/devices) for the full list
 
 - **SD card plugins**: install plugins for book catalogs, downloads, and tools in the device's web interface. Enable Plugins under Settings → Connectivity to show them on Home. On-device plugins use existing firmware screens and operations. JavaScript runs in a browser on your phone or computer, and its page must stay open while it works. Plugins follow [CrossPoint's reading-focused scope](SCOPE.md#out-of-scope). See the [plugin guide](docs/sd-plugins.md).
 
+---
+
+## Boox Picco & Fork Enhancements
+
+This fork includes dedicated enhancements tuned for the Boox Picco (and compatible FreeInk devices):
+
+### 1. Single-Pass Non-Flicker Anti-Aliasing & Page Buffering (Picco)
+
+<img src="./docs/images/picco-aa-reader.png" alt="Boox Picco Single-Pass Anti-Aliasing Reader" width="260" />
+
+- **Zero-flicker 1-pass AA LUTs**: Custom single-pass combined waveforms across all Boox Picco panel variants (`SSD2677 SE0400NQW47`, `SSD1677 DEPG0397`, `YRD0426`, `OPM040B3`). Gray anti-aliased edge pixels reset to white and develop straight to gray in a single refresh instead of drawing thick black text first and blinking on a second lightening pass.
+- **Surrounding-page buffering**: Pre-decodes next-page images to `.pxc` during idle time (all boards) and pre-renders surrounding pages (`currentPage + 1`, `currentPage - 1`, `currentPage + 2`) into a 4-slot PSRAM cache (`ReaderPageCache`) so forward and backward page turns skip layout, font prewarm, and rasterization.
+- **Controls**: Enabled automatically when **Text Anti-Aliasing** is on (Settings → Text Settings → Anti-Aliasing). Standard reader page-turn buttons and touch zones apply.
+
+### 2. Interactive EPUB Image Viewer
+
+<img src="./docs/images/picco-image-viewer.png" alt="Interactive EPUB Image Viewer" width="260" />
+
+- Inspect illustrations, maps, and diagrams inside any EPUB at full screen with high-resolution `.zpxc` decoding (cached in PSRAM on PSRAM-equipped devices) and a compact bottom bar showing the image title and current zoom level (`1x`–`5x`).
+
+| Action | Control |
+| --- | --- |
+| Open image viewer | **Double-tap** any image on an EPUB page |
+| Zoom in (`1x` → `2x` → `3x` → `4x` → `5x`) | **Page Up** (`NavPrevious`) |
+| Zoom out (`5x` → `4x` → `3x` → `2x` → `1x`) | **Page Down** (`NavNext`) |
+| Pan zoomed image | **Touch & drag** across the screen |
+| Close image viewer | **Double-tap** anywhere on the screen |
+
+### 3. Built-in Countdown Timer
+
+<img src="./docs/images/picco-timer.png" alt="Built-in Countdown Timer" width="260" />
+
+- Accessible from the Home menu (**Timer** row on classic home, or the **clock icon** in the cover-grid tab bar).
+- Displays large high-contrast 7-segment `HH:MM:SS` digits, keeps the display **non-inverted** while stopped or counting down, prevents auto-sleep while active, and **persists your preset on the SD card** (`/.crosspoint/timer.bin`).
+- When the countdown reaches `00:00:00`, the screen flashes between inverted and non-inverted until stopped.
+
+| Action | Control |
+| --- | --- |
+| Select / deselect digit location | **Main / Top button** (short press) |
+| Move between digits (when unselected) | **Up / Down** buttons |
+| Increase / decrease digit value (when selected) | **Up / Down** buttons |
+| Start / pause countdown | **Single-tap** center of screen |
+| Reset timer back to saved preset | **Double-tap** center of screen |
+| Stop `00:00:00` flashing alarm | **Tap** screen or press any button |
+| Return to Home | **Back** button or tap `←` header arrow |
+
 ### Coming soon:
 
 - More themes.
