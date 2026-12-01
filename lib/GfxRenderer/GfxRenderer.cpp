@@ -2706,6 +2706,18 @@ void GfxRenderer::freeBwBufferChunks() {
  * Returns true if buffer was stored successfully, false if allocation failed.
  */
 bool GfxRenderer::storeBwBuffer() {
+  if (frameBuffer && frameBufferSize > 0 && HalMemory::getPsramHeap().totalBytes > 0) {
+    if (!psramBwBuffer || psramBwBufferSize != frameBufferSize) {
+      psramBwBuffer = HalMemory::allocatePsram(frameBufferSize);
+      psramBwBufferSize = psramBwBuffer ? frameBufferSize : 0;
+    }
+    if (psramBwBuffer) {
+      memcpy(psramBwBuffer.get(), frameBuffer, frameBufferSize);
+      psramBwBufferStored = true;
+      return true;
+    }
+  }
+
   // Allocate and copy each chunk
   for (size_t i = 0; i < bwBufferChunks.size(); i++) {
     // Check if any chunks are already allocated
@@ -2739,6 +2751,16 @@ bool GfxRenderer::storeBwBuffer() {
  * Uses chunked restoration to match chunked storage.
  */
 void GfxRenderer::restoreBwBuffer(const bool resyncPanelBaseline) {
+  if (psramBwBufferStored && psramBwBuffer && frameBuffer && psramBwBufferSize == frameBufferSize) {
+    memcpy(frameBuffer, psramBwBuffer.get(), frameBufferSize);
+    psramBwBufferStored = false;
+    if (resyncPanelBaseline) {
+      display.cleanupGrayscaleBuffers(frameBuffer);
+    }
+    return;
+  }
+  psramBwBufferStored = false;
+
   // Check if all chunks are allocated
   bool missingChunks = false;
   for (const auto& bwBufferChunk : bwBufferChunks) {

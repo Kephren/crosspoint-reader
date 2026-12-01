@@ -8,16 +8,24 @@
 
 class ImageBlock final : public Block {
  public:
-  ImageBlock(const std::string& imagePath, const std::string& srcPath, int16_t width, int16_t height);
+  ImageBlock(const std::string& imagePath, const std::string& srcPath, int16_t width, int16_t height,
+             std::string altText = "");
   ~ImageBlock() override = default;
 
+  const std::string& getImagePath() const { return imagePath; }
+  const std::string& getSrcPath() const { return srcPath; }
+  const std::string& getAltText() const { return altText; }
+  std::string getDisplayName() const;
   int16_t getWidth() const { return width; }
   int16_t getHeight() const { return height; }
 
   bool hasValidCache() const;
   bool needsDecode() const;
+  bool predecodeCache(GfxRenderer& renderer, int x, int y) const;
   void renderPlaceholder(GfxRenderer& renderer, int x, int y) const;
   static void clearRenderFailures();
+  static bool renderZoomed(GfxRenderer& renderer, const std::string& imagePath, int expectedWidth, int expectedHeight,
+                           int viewX, int viewY, int viewWidth, int viewHeight, int zoomPermille, int& panX, int& panY);
 
   // A page render draws its image up to ~13 times (BW double-refresh plus every
   // grayscale band pass), and each draw streams the whole .pxc off SD. The
@@ -44,6 +52,7 @@ class ImageBlock final : public Block {
  private:
   std::string imagePath;
   std::string srcPath;  // book-internal source href; empty once known-extracted
+  std::string altText;
   int16_t width;
   int16_t height;
 

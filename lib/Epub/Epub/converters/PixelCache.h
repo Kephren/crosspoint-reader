@@ -125,10 +125,17 @@ struct PixelCache {
     if (newTopRow <= bandStart) return true;
     if (newTopRow > height) newTopRow = height;
 
-    for (int r = bandStart; r < newTopRow; ++r) {
-      const int idx = r - bandStart;
-      const uint8_t* rowPtr = (idx < bandRows) ? (buffer + (size_t)idx * bytesPerRow) : zeroRow;
-      if (file.write(rowPtr, (size_t)bytesPerRow) != (size_t)bytesPerRow) {
+    const int inBandEnd = std::min(newTopRow, bandStart + bandRows);
+    if (inBandEnd > bandStart) {
+      const size_t batchBytes = static_cast<size_t>(inBandEnd - bandStart) * bytesPerRow;
+      if (file.write(buffer, batchBytes) != batchBytes) {
+        LOG_ERR("IMG", "Cache write error at row %d", bandStart);
+        ok = false;
+        return false;
+      }
+    }
+    for (int r = std::max(bandStart, inBandEnd); r < newTopRow; ++r) {
+      if (file.write(zeroRow, (size_t)bytesPerRow) != (size_t)bytesPerRow) {
         LOG_ERR("IMG", "Cache write error at row %d", r);
         ok = false;
         return false;
@@ -147,7 +154,21 @@ struct PixelCache {
       abort();
       return false;
     }
-    for (int r = flushedRows; r < height; ++r) {
+    int r = flushedRows;
+    if (r >= bandStart && r < bandStart + bandRows) {
+      const int endInBand = std::min(height, bandStart + bandRows);
+      if (endInBand > r) {
+        const size_t startIdx = static_cast<size_t>(r - bandStart);
+        const size_t batchBytes = static_cast<size_t>(endInBand - r) * bytesPerRow;
+        if (file.write(buffer + startIdx * bytesPerRow, batchBytes) != batchBytes) {
+          LOG_ERR("IMG", "Cache write error at row %d", r);
+          abort();
+          return false;
+        }
+        r = endInBand;
+      }
+    }
+    for (; r < height; ++r) {
       const int idx = r - bandStart;
       const uint8_t* rowPtr = (idx >= 0 && idx < bandRows) ? (buffer + (size_t)idx * bytesPerRow) : zeroRow;
       if (file.write(rowPtr, (size_t)bytesPerRow) != (size_t)bytesPerRow) {

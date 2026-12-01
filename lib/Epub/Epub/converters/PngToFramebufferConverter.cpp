@@ -251,15 +251,16 @@ int pngDrawCallback(PNGDRAW* pDraw) {
   bool useDithering = ctx->config->useDithering;
 
   // Pre-compute orientation and render-mode state once per callback.
+  const bool writeFb = !ctx->config->cacheOnly;
   DirectPixelWriter pw;
-  pw.init(*ctx->renderer);
+  if (writeFb) pw.init(*ctx->renderer);
 
   for (int dstY = firstDstY; dstY < endDstY; dstY++) {
     ctx->lastDstY = dstY;
     int outY = ctx->config->y + dstY;
     if (outY >= ctx->screenHeight) continue;
 
-    pw.beginRow(outY);
+    if (writeFb) pw.beginRow(outY);
 
     // The cache streams to disk one row at a time. Flushing rows below this one
     // (PNGdec delivers scanlines top to bottom) repositions the single-row band.
@@ -293,7 +294,7 @@ int pngDrawCallback(PNGDRAW* pDraw) {
           } else {
             ditheredGray = gray >> 6;
           }
-          pw.writePixel(outX, ditheredGray, ctx->alphaLineBuffer != nullptr);
+          if (writeFb) pw.writePixel(outX, ditheredGray, ctx->alphaLineBuffer != nullptr);
           if (caching) cw.writePixel(outX, ditheredGray);
         }
       }
@@ -399,6 +400,10 @@ bool PngToFramebufferConverter::decodeToFramebuffer(const std::string& imagePath
     ctx.dstWidth = (int)(ctx.visibleWidth * ctx.scale);
     ctx.dstHeight = (int)(ctx.visibleHeight * ctx.scale);
   }
+  if (config.cacheOnly) {
+    ctx.screenWidth = config.x + ctx.dstWidth;
+    ctx.screenHeight = config.y + ctx.dstHeight;
+  }
   ctx.lastDstY = -1;  // Reset row tracking
 
   const int pixelType = png->getPixelType();
@@ -459,6 +464,9 @@ bool PngToFramebufferConverter::decodeToFramebuffer(const std::string& imagePath
       ctx.caching = false;
     }
   }
+  if (config.cacheOnly && !ctx.caching) {
+    return false;
+  }
 
   unsigned long decodeStart = millis();
   ctx.lastYieldMs = decodeStart;
@@ -478,7 +486,11 @@ bool PngToFramebufferConverter::decodeToFramebuffer(const std::string& imagePath
 
   // Finalize the streamed cache (caching may have been cleared on a flush error).
   if (ctx.caching) {
-    ctx.cache.finalize();
+    if (!ctx.cache.finalize() && config.cacheOnly) {
+      return false;
+    }
+  } else if (config.cacheOnly) {
+    return false;
   }
 
   return true;

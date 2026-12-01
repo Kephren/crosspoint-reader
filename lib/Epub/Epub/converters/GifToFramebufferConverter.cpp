@@ -65,15 +65,16 @@ void renderCanvasRow(const uint8_t* grayRow, int srcY, GifContext& ctx) {
   if (firstDstY >= endDstY || firstDstY >= ctx.dstHeight) return;
   if (endDstY > ctx.dstHeight) endDstY = ctx.dstHeight;
 
+  const bool writeFb = !ctx.config->cacheOnly;
   DirectPixelWriter pw;
-  pw.init(*ctx.renderer);
+  if (writeFb) pw.init(*ctx.renderer);
 
   for (int dstY = firstDstY; dstY < endDstY; ++dstY) {
     ctx.lastDstY = dstY;
     const int outY = ctx.config->y + dstY;
     if (outY >= ctx.screenHeight) continue;
 
-    pw.beginRow(outY);
+    if (writeFb) pw.beginRow(outY);
 
     const bool caching = ctx.caching;
     DirectCacheWriter cw;
@@ -103,7 +104,7 @@ void renderCanvasRow(const uint8_t* grayRow, int srcY, GifContext& ctx) {
           ditheredGray = gray / 85;
           if (ditheredGray > 3) ditheredGray = 3;
         }
-        pw.writePixel(outX, ditheredGray);
+        if (writeFb) pw.writePixel(outX, ditheredGray);
         if (caching) cw.writePixel(outX, ditheredGray);
       }
 
@@ -301,6 +302,10 @@ bool GifToFramebufferConverter::decodeToFramebuffer(const std::string& imagePath
     LOG_ERR("GIF", "Degenerate output dimensions %dx%d for %s", ctx.dstWidth, ctx.dstHeight, imagePath.c_str());
     return false;
   }
+  if (config.cacheOnly) {
+    ctx.screenWidth = config.x + ctx.dstWidth;
+    ctx.screenHeight = config.y + ctx.dstHeight;
+  }
 
   ctx.grayRow = makeUniqueNoThrow<uint8_t[]>(ctx.srcWidth);
   ctx.whiteRow = makeUniqueNoThrow<uint8_t[]>(ctx.srcWidth);
@@ -334,6 +339,9 @@ bool GifToFramebufferConverter::decodeToFramebuffer(const std::string& imagePath
       LOG_ERR("GIF", "Failed to start cache stream");
       return false;
     }
+  }
+  if (config.cacheOnly && !ctx.caching) {
+    return false;
   }
 
   int delayMs = 0;

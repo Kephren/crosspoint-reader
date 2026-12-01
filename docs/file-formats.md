@@ -90,6 +90,12 @@ if (parsedSize != fileSize) {
 
 ## `section.bin`
 
+### Version 78
+
+Version 78 adds `altText` (`String`) to serialized `ImageBlock` records so the
+EPUB image viewer overlay can display the image's `alt`/`title` label (falling
+back to the source filename when empty). Book metadata and saved progress are kept.
+
 ### Version 77
 
 The header gains a `publisherFonts` byte after `wordSpacingPercent` (0 off, 1 ignore
@@ -544,6 +550,7 @@ struct TextBlock {
 struct ImageBlock {
     String imagePath;
     String srcPath;
+    String altText;
     s16 width;
     s16 height;
 };

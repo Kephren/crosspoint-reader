@@ -28,6 +28,8 @@ Check [our Devices page](https://crosspointreader.com/devices) for the full list
 
 - **Screenshots.**
 
+- **Timer**: built-in countdown timer (`HH:MM:SS`) accessible from the Home menu (clock icon). Press the main/top button to select or deselect a digit, use Up/Down to move between digits when unselected or change the digit value when selected, tap the center to start/pause, and double-tap to reset to the preset. Presets persist on the SD card (`/.crosspoint/timer.bin`), the display stays non-inverted while stopped or counting down, and the screen flashes inverted/non-inverted when the timer hits `00:00:00`.
+
 - **Custom fonts**: install your favorite fonts on the SD card.
 
 - **Tilt page turn (X3 and Sticky)**.

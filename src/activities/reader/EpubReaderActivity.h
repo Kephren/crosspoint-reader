@@ -18,6 +18,7 @@
 #include "LinkNoteTitle.h"
 #include "ProgressMapper.h"
 #include "ReaderActivity.h"
+#include "ReaderPageCache.h"
 #include "ReaderToolbarUi.h"
 #include "components/OptionPopup.h"
 
@@ -123,6 +124,36 @@ class EpubReaderActivity final : public ReaderActivity {
   std::vector<PageLink> currentPageLinks;
   int currentPageLinkMarginLeft = 0;
   int currentPageLinkMarginTop = 0;
+
+  // Image overlay viewer (double-tap an image on the page to open, touch-drag to
+  // pan, Up/Down page buttons to zoom in/out, double-tap in viewer to close).
+  using PageImageEntry = ReaderPageImageEntry;
+  std::vector<PageImageEntry> currentPageImages;
+  static constexpr unsigned long IMAGE_DOUBLE_TAP_MS = 450;
+  int pendingImageTapIndex = -1;
+  int pendingImageTapX = 0;
+  int pendingImageTapY = 0;
+  unsigned long pendingImageTapHeldMs = 0;
+  unsigned long pendingImageTapTimeMs = 0;
+  bool imageViewerActive = false;
+  std::string viewerImagePath;
+  std::string viewerImageTitle;
+  int16_t viewerImageWidth = 0;
+  int16_t viewerImageHeight = 0;
+  uint8_t viewerZoomIndex = 0;
+  int viewerPanX = 0;
+  int viewerPanY = 0;
+  bool viewerTouchActive = false;
+  bool viewerTouchDragged = false;
+  int viewerTouchStartX = 0;
+  int viewerTouchStartY = 0;
+  int viewerTouchLastX = 0;
+  int viewerTouchLastY = 0;
+  unsigned long viewerLastTapMs = 0;
+  void openImageViewer(const PageImageEntry& image);
+  void closeImageViewer();
+  void handleImageViewerInput();
+  void renderImageViewer();
   struct SavedPosition {
     int spineIndex;
     int pageNumber;
@@ -170,7 +201,9 @@ class EpubReaderActivity final : public ReaderActivity {
   bool makeRoomForChapterBuild();
   static constexpr uint32_t BUILD_ROOM_WAIT_MS = 5000;
   static constexpr uint32_t BUILD_ROOM_STEP_MS = 50;
-  bool inputOverPage() const override { return overlay != Overlay::None || ReaderActivity::inputOverPage(); }
+  bool inputOverPage() const override {
+    return imageViewerActive || overlay != Overlay::None || ReaderActivity::inputOverPage();
+  }
   // "Connecting Bluetooth…" or "Bluetooth failed" in place of the status bar title.
   mutable LinkNoteTitle linkNoteTitle;
   static constexpr size_t RENDER_MIN_FREE_HEAP = 24 * 1024;
@@ -237,6 +270,9 @@ class EpubReaderActivity final : public ReaderActivity {
 
   void renderContents(std::unique_ptr<Page> page, int orientedMarginTop, int orientedMarginRight,
                       int orientedMarginBottom, int orientedMarginLeft);
+  ReaderPageCache pageCache;
+  void invalidatePreRenderedPages() { pageCache.invalidate(); }
+  ReaderPageCache::Callbacks makePageCacheCallbacks();
   bool drawClippingHighlights(const Page& page, int fontId, int orientedMarginTop, int orientedMarginLeft) const;
   void renderStatusBar() const;
   void applyOrientation(uint8_t orientation);

@@ -1785,6 +1785,7 @@ void XMLCALL ChapterHtmlSlimParser::startElement(void* userData, const XML_Char*
   if (matches(name, IMAGE_TAGS, std::size(IMAGE_TAGS))) {
     std::string src;
     std::string alt;
+    std::string titleAttr;
     if (atts != nullptr) {
       for (int i = 0; atts[i]; i += 2) {
         if (strcmp(atts[i], "src") == 0) {
@@ -1793,6 +1794,8 @@ void XMLCALL ChapterHtmlSlimParser::startElement(void* userData, const XML_Char*
           src = atts[i + 1];
         } else if (strcmp(atts[i], "alt") == 0) {
           alt = atts[i + 1];
+        } else if (strcmp(atts[i], "title") == 0) {
+          titleAttr = atts[i + 1];
         }
       }
 
@@ -2040,8 +2043,16 @@ void XMLCALL ChapterHtmlSlimParser::startElement(void* userData, const XML_Char*
                 }
                 self->currentPageNextY += imageMarginTop;
 
-                auto imageBlock =
-                    makeUniqueNoThrow<ImageBlock>(cachedImagePath, resolvedPath, displayWidth, displayHeight);
+                std::string imageLabel = !alt.empty() ? alt : titleAttr;
+                for (char& ch : imageLabel) {
+                  if (ch == '\r' || ch == '\n' || ch == '\t') ch = ' ';
+                }
+                while (!imageLabel.empty() && imageLabel.front() == ' ') imageLabel.erase(imageLabel.begin());
+                while (!imageLabel.empty() && imageLabel.back() == ' ') imageLabel.pop_back();
+                if (imageLabel.size() > 120) imageLabel.resize(120);
+
+                auto imageBlock = makeUniqueNoThrow<ImageBlock>(cachedImagePath, resolvedPath, displayWidth,
+                                                                displayHeight, std::move(imageLabel));
                 if (!imageBlock) {
                   LOG_ERR("EHP", "Failed to create ImageBlock");
                   self->layoutOom = true;

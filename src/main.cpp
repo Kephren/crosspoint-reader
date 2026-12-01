@@ -1103,6 +1103,12 @@ void loop() {
     if (!mappedInputManager.powerSleepRequested()) return;
   }
 
+  if (loopStartTime >= allowSleepAt &&
+      (mappedInputManager.wasPowerSingleClick() || mappedInputManager.powerSleepClick()) &&
+      activityManager.handlePowerSingleClick()) {
+    mappedInputManager.consumePowerGesture();
+  }
+
   if (loopStartTime < allowSleepAt && BoardConfig::isPaperMono()) {
     // The PMIC wake click can arrive after setup. Drop it before it can outlast the sleep guard.
     mappedInputManager.resetPowerButtonInput();

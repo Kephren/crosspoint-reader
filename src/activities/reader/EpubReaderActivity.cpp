@@ -239,6 +239,7 @@ ClipSelectionActivity::Selection lookupReturnSelectionFor(const ClippingResult& 
 }  // namespace
 
 EpubReaderActivity::~EpubReaderActivity() {
+  ImageBlock::releaseRenderCache();
   ImageBlock::setExtractor(nullptr, nullptr);
   // ActivityManager destroys activities with its RenderLock already held;
   // taking another here self-deadlocks (renderingMutex is non-recursive).
@@ -463,7 +464,7 @@ bool EpubReaderActivity::anyButtonPressed() const {
 bool EpubReaderActivity::backgroundBuildTick() {
   RenderLock lock(RenderLock::Mode::Try);
   // Not under an open toolbar or panel: those repaint straight onto the page in the framebuffer.
-  if (!lock.ownsLock() || overlay != Overlay::None || !backgroundBuildWanted()) return false;
+  if (!lock.ownsLock() || imageViewerActive || overlay != Overlay::None || !backgroundBuildWanted()) return false;
   // A button is down or a page turn is queued: the next loop frames act on it first.
   if (buttonContactClosed() || anyButtonPressed() || pendingManualTurn != 0 || !buildTickHeapGate()) return false;
   // A build step can lend the framebuffer (image probes), which hands it back white while the
@@ -494,8 +495,8 @@ void EpubReaderActivity::idlePrewarmTick() {
   RenderLock lock(RenderLock::Mode::Try);
   if (!lock.ownsLock()) return;
 
-  if (!section || section->isBuilding() || !renderer.hasFrameBuffer() || overlay != Overlay::None ||
-      lastRenderCompleteMs == 0) {
+  if (!section || section->isBuilding() || !renderer.hasFrameBuffer() || imageViewerActive ||
+      overlay != Overlay::None || lastRenderCompleteMs == 0) {
     return;
   }
   if (idlePrewarmSpine != currentSpineIndex || idlePrewarmPage != section->currentPage) {
@@ -585,7 +586,11 @@ void EpubReaderActivity::startClipSelection(const int initialX, const int initia
       const int clippingIndex = clippingAtPoint(*page, initialX, initialY);
       if (clippingIndex >= 0) {
         const bool removed = CLIPPINGS.removeClippingAt(static_cast<size_t>(clippingIndex));
-        if (!removed) LOG_ERR("CLIP", "Failed to delete highlighted clipping %d", clippingIndex);
+        if (!removed) {
+          LOG_ERR("CLIP", "Failed to delete highlighted clipping %d", clippingIndex);
+        } else {
+          invalidatePreRenderedPages();
+        }
         clippingMessage = removed ? StrId::STR_CLIPPING_REMOVED : StrId::STR_CLIPPING_DELETE_FAILED;
         showClippingMessage = true;
         clippingMessageTime = millis();
@@ -706,6 +711,7 @@ void EpubReaderActivity::startClipSelection(const int initialX, const int initia
         chapterTitle.c_str(), paragraphIndex, clipping.text, layoutSignature, clipping.startOffset, clipping.endOffset);
     bool exported = false;
     if (addResult == ClippingStore::AddResult::Added) {
+      invalidatePreRenderedPages();
       exported = ClippingsManager::saveClipping(bookTitle, author, chapterTitle, startPage + 1, clipping.text);
     }
     clippingMessage = addResult == ClippingStore::AddResult::LimitReached ? StrId::STR_CLIPPING_LIMIT_REACHED
@@ -813,6 +819,72 @@ void EpubReaderActivity::loop() {
     return;
   }
 
+  constexpr unsigned long IDLE_PREWARM_DEBOUNCE_MS = 400;
+  {
+    RenderLock lock(RenderLock::Mode::Try);
+    if (lock.ownsLock() && section && !section->isBuilding() && renderer.hasFrameBuffer() && !imageViewerActive &&
+        overlay == Overlay::None && lastRenderCompleteMs != 0 &&
+        millis() - lastRenderCompleteMs > IDLE_PREWARM_DEBOUNCE_MS && ESP.getFreeHeap() > RENDER_MIN_FREE_HEAP &&
+        ESP.getMaxAllocHeap() > BACKGROUND_BUILD_MIN_MAX_ALLOC &&
+        !pageCache.idleDoneFor(currentSpineIndex, section->currentPage)) {
+      int orientedMarginTop, orientedMarginRight, orientedMarginBottom, orientedMarginLeft;
+      renderer.getOrientedViewableTRBL(&orientedMarginTop, &orientedMarginRight, &orientedMarginBottom,
+                                       &orientedMarginLeft);
+      orientedMarginTop += SETTINGS.screenMargin;
+      orientedMarginRight += SETTINGS.screenMargin;
+      orientedMarginBottom += SETTINGS.screenMargin;
+      orientedMarginLeft += SETTINGS.screenMargin;
+
+      const int nextPage = section->currentPage + 1;
+      if (nextPage < static_cast<int>(section->pageCount)) {
+        if (const auto p = section->loadPage(nextPage)) {
+          ReaderPageCache::predecodePageImages(renderer, *p, orientedMarginLeft, orientedMarginTop);
+        }
+      }
+
+      if (HalMemory::getPsramHeap().freeBytes > 0) {
+        auto needsPreRender = [&](const int targetPage) {
+          if (targetPage < 0 || targetPage >= static_cast<int>(section->pageCount)) return false;
+          const int savedPage = section->currentPage;
+          const bool savedBookmarked = currentPageBookmarked;
+          section->currentPage = targetPage;
+          updateBookmarkFlag();
+          const bool targetBookmarked = currentPageBookmarked;
+          section->currentPage = savedPage;
+          currentPageBookmarked = savedBookmarked;
+          return pageCache.find(currentSpineIndex, targetPage, section->pageCount, false, targetBookmarked,
+                                automaticPageTurnActive) == nullptr;
+        };
+
+        const auto cb = makePageCacheCallbacks();
+        const int prevPage = section->currentPage - 1;
+        const int next2Page = section->currentPage + 2;
+        if (needsPreRender(nextPage)) {
+          if (!pageCache.preRender(renderer, gpio, *section, currentSpineIndex, nextPage, orientedMarginTop,
+                                   orientedMarginRight, orientedMarginBottom, orientedMarginLeft,
+                                   automaticPageTurnActive, cb)) {
+            pageCache.markIdleDone(currentSpineIndex, section->currentPage);
+          }
+        } else if (needsPreRender(prevPage)) {
+          if (!pageCache.preRender(renderer, gpio, *section, currentSpineIndex, prevPage, orientedMarginTop,
+                                   orientedMarginRight, orientedMarginBottom, orientedMarginLeft,
+                                   automaticPageTurnActive, cb)) {
+            pageCache.markIdleDone(currentSpineIndex, section->currentPage);
+          }
+        } else if (needsPreRender(next2Page)) {
+          if (!pageCache.preRender(renderer, gpio, *section, currentSpineIndex, next2Page, orientedMarginTop,
+                                   orientedMarginRight, orientedMarginBottom, orientedMarginLeft,
+                                   automaticPageTurnActive, cb)) {
+            pageCache.markIdleDone(currentSpineIndex, section->currentPage);
+          }
+        } else {
+          pageCache.markIdleDone(currentSpineIndex, section->currentPage);
+        }
+      } else {
+        pageCache.markIdleDone(currentSpineIndex, section->currentPage);
+      }
+    }
+  }
   {
     RenderLock lock(RenderLock::Mode::Try);
     // Never next to the radio: once the reader reaches the watermark, the build starts in
@@ -847,6 +919,12 @@ void EpubReaderActivity::loop() {
     pendingReadFolderMove = SETTINGS.moveFinishedToReadFolder && !isInReadFolder(epub->getPath());
   } else {
     pendingReadFolderMove = false;
+  }
+
+  if (imageViewerActive) {
+    lastPageTurnTime = millis();
+    handleImageViewerInput();
+    return;
   }
 
   const auto touch =
@@ -1029,9 +1107,93 @@ void EpubReaderActivity::loop() {
       const auto* link = EpubReaderUtils::linkAtPoint(currentPageLinks, touchX, touchY, currentPageLinkMarginLeft,
                                                       currentPageLinkMarginTop);
       if (link) {
+        pendingImageTapIndex = -1;
         navigateToHref(link->href, true);
         haptic_feedback::touchAction();
         return;
+      }
+    }
+  }
+
+  // Image double-tap detection: hold the first tap on a PageImage for
+  // IMAGE_DOUBLE_TAP_MS so a second tap opens the image viewer instead of
+  // turning the page or opening the reader menu. If no second tap arrives,
+  // fire the deferred single-tap action.
+  if (!atEndOfBook && !currentPageImages.empty() && SETTINGS.touchReaderControls && mappedInput.hasTouch()) {
+    int tapX = 0;
+    int tapY = 0;
+    if (mappedInput.wasScreenTapped(tapX, tapY)) {
+      int hitIndex = -1;
+      for (size_t i = 0; i < currentPageImages.size(); ++i) {
+        const auto& img = currentPageImages[i];
+        if (tapX >= img.x && tapX < img.x + img.width && tapY >= img.y && tapY < img.y + img.height) {
+          hitIndex = static_cast<int>(i);
+          break;
+        }
+      }
+      if (hitIndex >= 0) {
+        const unsigned long now = millis();
+        if (pendingImageTapIndex == hitIndex && (now - pendingImageTapTimeMs) <= IMAGE_DOUBLE_TAP_MS) {
+          pendingImageTapIndex = -1;
+          openImageViewer(currentPageImages[static_cast<size_t>(hitIndex)]);
+          haptic_feedback::touchAction();
+          return;
+        }
+        pendingImageTapIndex = hitIndex;
+        pendingImageTapX = tapX;
+        pendingImageTapY = tapY;
+        pendingImageTapHeldMs = gpio.lastTouchHeldMs();
+        pendingImageTapTimeMs = now;
+        return;
+      }
+      pendingImageTapIndex = -1;
+    } else if (pendingImageTapIndex >= 0) {
+      int heldX = 0;
+      int heldY = 0;
+      const bool fingerDown = mappedInput.isScreenTouchHeld(heldX, heldY);
+      const unsigned long elapsed = millis() - pendingImageTapTimeMs;
+      if (elapsed >= IMAGE_DOUBLE_TAP_MS && (!fingerDown || elapsed >= IMAGE_DOUBLE_TAP_MS * 2)) {
+        const int deferredX = pendingImageTapX;
+        const int deferredY = pendingImageTapY;
+        const unsigned long deferredHeldMs = pendingImageTapHeldMs;
+        pendingImageTapIndex = -1;
+        const int screenW = renderer.getScreenWidth();
+        const int screenH = renderer.getScreenHeight();
+        if (SETTINGS.showReaderMenu == CrossPointSettings::READER_MENU_TAP && deferredX >= screenW / 3 &&
+            deferredX < screenW - screenW / 3 && deferredY >= screenH / 3 && deferredY < screenH - screenH / 3) {
+          haptic_feedback::touchAction();
+          if (usesToolbarMenu() && section) {
+            pendingManualTurn = 0;
+            openOverlay(Overlay::Toolbar);
+          } else {
+            openReaderMenu();
+          }
+          return;
+        }
+        const bool nextTaps = ReaderUtils::gestureAllowsTap(SETTINGS.pageTurnGesture);
+        const bool prevTaps = ReaderUtils::gestureAllowsTap(SETTINGS.previousPageGesture);
+        if ((nextTaps || prevTaps) && section) {
+          const bool rtlBook = ReaderUtils::isRtlBookLanguage(epub->getLanguage());
+          const bool inverted = (SETTINGS.pageTurnGesture == CrossPointSettings::INVERTED_TAP ||
+                                 SETTINGS.previousPageGesture == CrossPointSettings::INVERTED_TAP) != rtlBook;
+          const bool nextZone = inverted ? deferredX < (screenW * 2) / 3 : deferredX >= screenW / 3;
+          const bool nextTurn = nextTaps && (!prevTaps || nextZone);
+          const bool prevTurn = prevTaps && (!nextTaps || !nextZone);
+          if (nextTurn || prevTurn) {
+            if (deferredHeldMs >= ReaderUtils::SKIP_HOLD_MS &&
+                SETTINGS.longPressButtonBehavior == SETTINGS.CHAPTER_SKIP) {
+              const bool succeeded = skipPages(nextTurn ? 1 : -1);
+              notePageTurn(false, succeeded);
+              if (succeeded) haptic_feedback::touchAction(true);
+            } else {
+              const bool succeeded = pageTurn(nextTurn);
+              notePageTurn(nextTurn, succeeded);
+              if (succeeded) haptic_feedback::touchAction();
+            }
+            requestUpdate();
+            return;
+          }
+        }
       }
     }
   }
@@ -1520,6 +1682,7 @@ void EpubReaderActivity::applyOrientation(const uint8_t orientation) {
   }
   ReaderUtils::applyOrientation(renderer, SETTINGS.orientation);
   appliedOrientation = orientation;
+  invalidatePreRenderedPages();
   section.reset();
 }
 
@@ -1722,11 +1885,18 @@ bool EpubReaderActivity::skipLoopDelay() {
   // The main loop holds the render lock while querying this hint. It keeps yielding while a button
   // is down: a press that starts inside a long build step gets its second debounce sample ~5 ms
   // after the step instead of after a 10 ms sleep.
-  return overlay == Overlay::None && !buildHeapPaused && backgroundBuildWanted();
+  return !imageViewerActive && overlay == Overlay::None && !buildHeapPaused && backgroundBuildWanted();
 }
 
 void EpubReaderActivity::renderBook() {
+  if (imageViewerActive) {
+    settleOverlayRefresh();
+    renderImageViewer();
+    return;
+  }
   currentPageLinks.clear();
+  currentPageImages.clear();
+  pendingImageTapIndex = -1;
   if (!epub) return;
   // A radio start in flight takes ~50 KB while the stack comes up: the page waits for it rather than
   // take the heap beside it (X3: abort() in a page restore at free 22,676 B). About 20 ms, once a visit.
@@ -2024,6 +2194,25 @@ void EpubReaderActivity::renderBook() {
 
   updateBookmarkFlag();
 
+  if (const auto* cached = pageCache.find(currentSpineIndex, section->currentPage, section->pageCount,
+                                          section->isBuilding(), currentPageBookmarked, automaticPageTurnActive)) {
+    pageLoadRetryCount = 0;
+    currentPageVisibleOffset = cached->visibleTextOffset;
+    currentPageFootnotes = cached->footnotes;
+    currentPageLinks = cached->links;
+    currentPageLinkMarginLeft = orientedMarginLeft;
+    currentPageLinkMarginTop = orientedMarginTop;
+    currentPageImages = cached->images;
+    discardOverlayPage();
+    const auto start = millis();
+    if (pageCache.displayCached(renderer, *cached, pagesUntilFullRefresh, forcedRefreshPending)) {
+      LOG_DBG("ERS", "Rendered cached page in %lums", millis() - start);
+      lastRenderCompleteMs = millis();
+      markPageRendered();
+      goto page_render_done;
+    }
+  }
+
   {
     auto p = section->loadPage(section->currentPage);
     if (!p) {
@@ -2054,6 +2243,28 @@ void EpubReaderActivity::renderBook() {
     currentPageLinkMarginLeft = orientedMarginLeft;
     currentPageLinkMarginTop = orientedMarginTop;
 
+    if (SETTINGS.imageRendering != CrossPointSettings::IMAGES_SUPPRESS) {
+      size_t imageCount = 0;
+      for (const auto& element : p->elements) {
+        if (element->getTag() == TAG_PageImage) ++imageCount;
+      }
+      if (imageCount > 0) {
+        currentPageImages.reserve(imageCount);
+        for (const auto& element : p->elements) {
+          if (element->getTag() != TAG_PageImage) continue;
+          const auto& pageImg = static_cast<const PageImage&>(*element);
+          const auto& block = pageImg.getImageBlock();
+          currentPageImages.push_back({static_cast<int16_t>(pageImg.xPos + orientedMarginLeft),
+                                       static_cast<int16_t>(pageImg.yPos + orientedMarginTop), block.getWidth(),
+                                       block.getHeight(), block.getImagePath(), block.getDisplayName()});
+        }
+      }
+    }
+
+    // The overlay and non-tiled grayscale renderer share the renderer's single
+    // stored-BW slot. Release the old page snapshot before renderContents()
+    // needs that slot, then snapshot the newly rendered page below.
+    discardOverlayPage();
     const auto start = millis();
     renderContents(std::move(p), orientedMarginTop, orientedMarginRight, orientedMarginBottom, orientedMarginLeft);
     LOG_DBG("ERS", "Rendered page in %dms", millis() - start);
@@ -2061,6 +2272,7 @@ void EpubReaderActivity::renderBook() {
     markPageRendered();
   }
 
+page_render_done:
   const int estimatedTotalPages = section->estimatedTotalPages();
   if (currentSpineIndex != lastSavedSpineIndex || section->currentPage != lastSavedPage ||
       estimatedTotalPages != lastSavedPageCount) {
@@ -2180,6 +2392,16 @@ void EpubReaderActivity::rememberCurrentContentOffset() {
   }
 }
 
+ReaderPageCache::Callbacks EpubReaderActivity::makePageCacheCallbacks() {
+  return {
+      [this]() { updateBookmarkFlag(); },
+      [this]() { return currentPageBookmarked; },
+      [this](bool v) { currentPageBookmarked = v; },
+      [this](const Page& page, int fontId, int top, int left) { drawClippingHighlights(page, fontId, top, left); },
+      [this]() { renderStatusBar(); },
+  };
+}
+
 void EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int orientedMarginTop,
                                         const int orientedMarginRight, const int orientedMarginBottom,
                                         const int orientedMarginLeft) {
@@ -2263,40 +2485,11 @@ void EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int or
   renderStatusBar();
   const auto tBwRender = millis();
 
-  if (absoluteImageGrayscale) {
-    const auto baseMode = cleanImageBasePending ? HalDisplay::HALF_REFRESH : HalDisplay::FAST_REFRESH;
-    if (!renderer.displayGrayscaleBase(HalDisplay::GrayscaleMode::Absolute, baseMode)) {
-      LOG_ERR("ERS", "Could not start absolute image page; displaying B/W");
-      ReaderUtils::displayWithRefreshCycle(renderer, pagesUntilFullRefresh);
-      return;
-    }
-    LOG_DBG("ERS", "Image page: absolute grayscale waveform");
-    pagesUntilFullRefresh = 1;
-  } else if (pageHasImages && !combinedGrayscaleBase) {
-    // Image pages use one base refresh before the grayscale pass. FAST leaves
-    // the panel receptive to the gray waveform; pending cleanup still honors
-    // the scheduled/manual HALF refresh.
-    renderer.displayBuffer(cleanImageBasePending ? HalDisplay::HALF_REFRESH : HalDisplay::FAST_REFRESH);
-    pagesUntilFullRefresh = 1;
-  } else if (combinedGrayscaleBase) {
-    // Stash the base without activating; displayGrayBuffer() below commits
-    // base + grays as one waveform.
-    ReaderUtils::displayBaseWithRefreshCycle(renderer, pagesUntilFullRefresh);
-  } else if (needsAnyGrayscale) {
-    if (pagesUntilFullRefresh <= 1) {
-      // A cleanup refresh settles X3 correctly only when its grayscale
-      // preconditioning waveform runs before the gray planes are written.
-      renderer.displayBuffer(HalDisplay::HALF_REFRESH);
-      renderer.preconditionGrayscale();
-      pagesUntilFullRefresh = SETTINGS.getRefreshFrequency();
-    } else if (overlapRefresh) {
-      ReaderUtils::displayWithRefreshCycle(renderer, pagesUntilFullRefresh, /*async=*/true);
-    } else {
-      renderer.displayGrayscaleBase(HalDisplay::FAST_REFRESH);
-      pagesUntilFullRefresh--;
-    }
-  } else {
-    ReaderUtils::displayWithRefreshCycle(renderer, pagesUntilFullRefresh);
+  ReaderPageCache::displayPageBase(renderer, pagesUntilFullRefresh, pageHasImages, needsAnyGrayscale,
+                                   absoluteImageGrayscale, combinedGrayscaleBase, overlapRefresh,
+                                   cleanImageBasePending);
+  if (absoluteImageGrayscale && !renderer.grayscaleCapabilities(HalDisplay::GrayscaleMode::Absolute).supported()) {
+    return;
   }
   const auto tDisplay = millis();
 
@@ -3268,6 +3461,7 @@ void EpubReaderActivity::applyReaderTextSettings() {
       nextPageNumber = section->currentPage;
     }
     // Release the old parser and page table before settings serialization needs heap.
+    invalidatePreRenderedPages();
     section.reset();  // force re-pagination with the new settings
   }
   SETTINGS.saveToFile();
@@ -3593,6 +3787,7 @@ void EpubReaderActivity::addBookmark() {
   if (!BookmarkFile::save(epub->getPath(), cachedBookmarks)) {
     LOG_ERR("ERS", "Failed to save bookmarks");
   }
+  invalidatePreRenderedPages();
   requestUpdate();
 }
 
@@ -3672,4 +3867,280 @@ CrossPointPosition EpubReaderActivity::getCurrentPosition() const {
     localPos.hasParagraphIndex = true;
   }
   return localPos;
+}
+
+// ---------------------------------------------------------------------------
+// Image Viewer Overlay
+// ---------------------------------------------------------------------------
+
+namespace {
+constexpr int kViewerZoomPermille[] = {1000, 2000, 3000, 4000, 5000};
+constexpr uint8_t kViewerZoomCount = static_cast<uint8_t>(std::size(kViewerZoomPermille));
+constexpr int kViewerDragThresholdPx = 12;
+}  // namespace
+
+void EpubReaderActivity::openImageViewer(const PageImageEntry& image) {
+  {
+    RenderLock lock;
+    automaticPageTurnActive = false;
+    pendingManualTurn = 0;
+    pendingImageTapIndex = -1;
+    discardOverlayPage();
+    imageViewerActive = true;
+    viewerImagePath = image.imagePath;
+    viewerImageTitle = image.title;
+    viewerImageWidth = image.width;
+    viewerImageHeight = image.height;
+    viewerZoomIndex = 0;
+    viewerPanX = 0;
+    viewerPanY = 0;
+    viewerTouchActive = false;
+    viewerTouchDragged = false;
+    viewerLastTapMs = 0;
+  }
+  requestUpdate();
+}
+
+void EpubReaderActivity::closeImageViewer() {
+  {
+    RenderLock lock;
+    imageViewerActive = false;
+    viewerImagePath.clear();
+    viewerImageTitle.clear();
+    viewerTouchActive = false;
+    viewerTouchDragged = false;
+    viewerLastTapMs = 0;
+    pendingImageTapIndex = -1;
+    ImageBlock::releaseRenderCache();
+    forcedRefreshPending = true;
+  }
+  requestUpdate();
+}
+
+void EpubReaderActivity::handleImageViewerInput() {
+  int touchX = 0;
+  int touchY = 0;
+  if (mappedInput.wasScreenTouchPressed(touchX, touchY)) {
+    viewerTouchActive = true;
+    viewerTouchDragged = false;
+    viewerTouchStartX = viewerTouchLastX = touchX;
+    viewerTouchStartY = viewerTouchLastY = touchY;
+  }
+
+  if (mappedInput.isScreenTouchHeld(touchX, touchY)) {
+    if (!viewerTouchActive) {
+      viewerTouchActive = true;
+      viewerTouchDragged = false;
+      viewerTouchStartX = viewerTouchLastX = touchX;
+      viewerTouchStartY = viewerTouchLastY = touchY;
+    } else {
+      viewerTouchLastX = touchX;
+      viewerTouchLastY = touchY;
+      if (std::abs(touchX - viewerTouchStartX) >= kViewerDragThresholdPx ||
+          std::abs(touchY - viewerTouchStartY) >= kViewerDragThresholdPx) {
+        viewerTouchDragged = true;
+      }
+    }
+    return;
+  }
+
+  if (viewerTouchActive && viewerTouchDragged) {
+    const int dx = viewerTouchStartX - viewerTouchLastX;
+    const int dy = viewerTouchStartY - viewerTouchLastY;
+    viewerTouchActive = false;
+    viewerTouchDragged = false;
+    viewerLastTapMs = 0;
+    if (dx != 0 || dy != 0) {
+      {
+        RenderLock lock;
+        viewerPanX += dx;
+        viewerPanY += dy;
+      }
+      haptic_feedback::touchAction();
+      requestUpdate();
+    }
+    return;
+  }
+
+  viewerTouchActive = false;
+  viewerTouchDragged = false;
+
+  if (mappedInput.wasScreenTapped(touchX, touchY)) {
+    const unsigned long now = millis();
+    if (viewerLastTapMs != 0 && (now - viewerLastTapMs) <= IMAGE_DOUBLE_TAP_MS) {
+      closeImageViewer();
+      haptic_feedback::touchAction();
+      return;
+    }
+    viewerLastTapMs = now;
+    return;
+  }
+
+  const bool zoomIn = mappedInput.wasPressed(MappedInputManager::Button::NavPrevious);
+  const bool zoomOut = mappedInput.wasPressed(MappedInputManager::Button::NavNext);
+  if (zoomIn && viewerZoomIndex + 1 < kViewerZoomCount) {
+    {
+      RenderLock lock;
+      const int oldZoom = kViewerZoomPermille[viewerZoomIndex];
+      ++viewerZoomIndex;
+      const int newZoom = kViewerZoomPermille[viewerZoomIndex];
+      viewerPanX = (viewerPanX * newZoom) / oldZoom;
+      viewerPanY = (viewerPanY * newZoom) / oldZoom;
+    }
+    viewerLastTapMs = 0;
+    requestUpdate();
+    return;
+  }
+  if (zoomOut && viewerZoomIndex > 0) {
+    {
+      RenderLock lock;
+      const int oldZoom = kViewerZoomPermille[viewerZoomIndex];
+      --viewerZoomIndex;
+      const int newZoom = kViewerZoomPermille[viewerZoomIndex];
+      viewerPanX = (viewerPanX * newZoom) / oldZoom;
+      viewerPanY = (viewerPanY * newZoom) / oldZoom;
+    }
+    viewerLastTapMs = 0;
+    requestUpdate();
+    return;
+  }
+}
+
+void EpubReaderActivity::renderImageViewer() {
+  int orientedMarginTop, orientedMarginRight, orientedMarginBottom, orientedMarginLeft;
+  renderer.getOrientedViewableTRBL(&orientedMarginTop, &orientedMarginRight, &orientedMarginBottom,
+                                   &orientedMarginLeft);
+  const int screenWidth = renderer.getScreenWidth();
+  const int screenHeight = renderer.getScreenHeight();
+  const auto& metrics = UITheme::getInstance().getMetrics();
+
+  const int barHeight =
+      std::max<int>(UITheme::getInstance().getStatusBarHeight(), renderer.getLineHeight(SMALL_FONT_ID) + 8);
+  const int textY = screenHeight - barHeight - orientedMarginBottom - 4 + BoardConfig::ACTIVE.statusBarOffsetY;
+  const int corner = BoardConfig::ACTIVE.bottomCornerRadius != 0 ? BoardConfig::ACTIVE.bottomCornerRadius
+                                                                 : BoardConfig::ACTIVE.cornerRadius;
+  const int leftX = metrics.statusBarHorizontalMargin + std::max(orientedMarginLeft, corner) + 1;
+  const int rightX = screenWidth - metrics.statusBarHorizontalMargin - std::max(orientedMarginRight, corner);
+
+  const int viewX = orientedMarginLeft;
+  const int viewY = orientedMarginTop;
+  const int viewWidth = std::max(1, screenWidth - orientedMarginLeft - orientedMarginRight);
+  const int viewHeight = std::max(1, textY - 4 - orientedMarginTop);
+
+  const int zoomPermille = kViewerZoomPermille[std::min<uint8_t>(viewerZoomIndex, kViewerZoomCount - 1)];
+
+  char zoomStr[12];
+  snprintf(zoomStr, sizeof(zoomStr), "%dx", zoomPermille / 1000);
+  const int zoomWidth = renderer.getTextWidth(SMALL_FONT_ID, zoomStr);
+  const int zoomX = rightX - zoomWidth;
+
+  std::string centerTitle = viewerImageTitle;
+  const int sideReserve = zoomWidth + 24;
+  const int availableCenterWidth = std::max(0, (rightX - leftX) - 2 * sideReserve);
+  if (!centerTitle.empty() && availableCenterWidth > 0) {
+    if (renderer.getTextWidth(SMALL_FONT_ID, centerTitle.c_str()) > availableCenterWidth) {
+      centerTitle = renderer.truncatedText(SMALL_FONT_ID, centerTitle.c_str(), availableCenterWidth);
+    }
+  } else {
+    centerTitle.clear();
+  }
+  const int centerTitleWidth = centerTitle.empty() ? 0 : renderer.getTextWidth(SMALL_FONT_ID, centerTitle.c_str());
+  const int centerTitleX = leftX + ((rightX - leftX) - centerTitleWidth) / 2;
+
+  const bool imageGrayscale = SETTINGS.imageRendering != CrossPointSettings::IMAGES_DISPLAY_BW;
+  struct DitherScope {
+    GfxRenderer& renderer;
+    ~DitherScope() { renderer.setDitherImagesInBw(false); }
+  } ditherScope{renderer};
+  renderer.setDitherImagesInBw(!imageGrayscale);
+
+  auto drawBar = [&]() {
+    renderer.drawText(SMALL_FONT_ID, zoomX, textY, zoomStr);
+    if (!centerTitle.empty()) {
+      renderer.drawText(SMALL_FONT_ID, centerTitleX, textY, centerTitle.c_str());
+    }
+  };
+
+  renderer.clearScreen();
+  ImageBlock::renderZoomed(renderer, viewerImagePath, viewerImageWidth, viewerImageHeight, viewX, viewY, viewWidth,
+                           viewHeight, zoomPermille, viewerPanX, viewerPanY);
+  drawBar();
+
+  const bool needsGrayscale = imageGrayscale && !BoardConfig::isEegoA4();
+  const bool absoluteImageGrayscale = needsGrayscale && !gpio.deviceIsX3() &&
+                                      display.getController() == HalDisplay::Controller::UC8279 &&
+                                      renderer.grayscaleCapabilities(HalDisplay::GrayscaleMode::Absolute).supported();
+  const auto grayscale = renderer.grayscaleCapabilities(absoluteImageGrayscale ? HalDisplay::GrayscaleMode::Absolute
+                                                                               : HalDisplay::GrayscaleMode::Overlay);
+  const bool tiledGrayscale = needsGrayscale && grayscale.stripUploads;
+
+  if (absoluteImageGrayscale) {
+    if (!renderer.displayGrayscaleBase(HalDisplay::GrayscaleMode::Absolute, HalDisplay::HALF_REFRESH)) {
+      renderer.displayBuffer(HalDisplay::HALF_REFRESH);
+      return;
+    }
+  } else {
+    renderer.displayBuffer(HalDisplay::HALF_REFRESH);
+  }
+
+  if (!needsGrayscale) return;
+
+  auto renderGrayPass = [&]() {
+    ImageBlock::renderZoomed(renderer, viewerImagePath, viewerImageWidth, viewerImageHeight, viewX, viewY, viewWidth,
+                             viewHeight, zoomPermille, viewerPanX, viewerPanY);
+    if (absoluteImageGrayscale || BoardConfig::isEegoA4() || SETTINGS.textAntiAliasing) {
+      drawBar();
+    }
+  };
+
+  if (tiledGrayscale) {
+    constexpr int STRIP_ROWS = 80;
+    const int gh = renderer.getDisplayHeight();
+    const int gwBytes = renderer.getDisplayWidthBytes();
+    auto scratch = makeUniqueNoThrow<uint8_t[]>(static_cast<size_t>(gwBytes) * STRIP_ROWS);
+    renderer.waitRefreshComplete();
+    if (!scratch) return;
+
+    renderer.setRenderMode(GfxRenderer::GRAYSCALE_LSB);
+    for (int y = 0; y < gh; y += STRIP_ROWS) {
+      const int rows = (gh - y < STRIP_ROWS) ? (gh - y) : STRIP_ROWS;
+      renderer.beginStripTarget(scratch.get(), y, rows);
+      renderer.clearScreen(0x00);
+      renderGrayPass();
+      renderer.endStripTarget();
+      renderer.writeGrayscalePlaneStrip(true, scratch.get(), y, rows);
+    }
+
+    renderer.setRenderMode(GfxRenderer::GRAYSCALE_MSB);
+    for (int y = 0; y < gh; y += STRIP_ROWS) {
+      const int rows = (gh - y < STRIP_ROWS) ? (gh - y) : STRIP_ROWS;
+      renderer.beginStripTarget(scratch.get(), y, rows);
+      renderer.clearScreen(0x00);
+      renderGrayPass();
+      renderer.endStripTarget();
+      renderer.writeGrayscalePlaneStrip(false, scratch.get(), y, rows);
+    }
+
+    renderer.setRenderMode(GfxRenderer::BW);
+    renderer.displayGrayBuffer();
+    renderer.cleanupGrayscaleWithFrameBuffer();
+  } else {
+    if (!renderer.storeBwBuffer()) {
+      if (absoluteImageGrayscale) renderer.setRenderMode(GfxRenderer::BW);
+      return;
+    }
+    renderer.clearScreen(absoluteImageGrayscale ? 0xFF : 0x00);
+    renderer.setRenderMode(GfxRenderer::GRAYSCALE_LSB);
+    renderGrayPass();
+    renderer.copyGrayscaleLsbBuffers();
+
+    renderer.clearScreen(absoluteImageGrayscale ? 0xFF : 0x00);
+    renderer.setRenderMode(GfxRenderer::GRAYSCALE_MSB);
+    renderGrayPass();
+    renderer.copyGrayscaleMsbBuffers();
+
+    renderer.displayGrayBuffer();
+    renderer.setRenderMode(GfxRenderer::BW);
+    renderer.restoreBwBuffer();
+  }
 }
