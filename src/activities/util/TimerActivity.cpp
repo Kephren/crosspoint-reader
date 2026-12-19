@@ -173,6 +173,7 @@ void TimerActivity::onEnter() {
   display.setInverted(false);
   state = State::Stopped;
   alarmInverted = false;
+  touchFlashActive = false;
   digitEditing = false;
   pendingSingleTap = false;
   cleanRefreshPending = true;
@@ -194,28 +195,40 @@ void TimerActivity::loop() {
     return;
   }
 
-  // Handle screen tap (center tap starts/stops, double-tap resets to preset).
+  // End brief touch-feedback flash and restore crisp non-inverted display.
+  if (touchFlashActive && (now - touchFlashStartMs) >= TOUCH_FLASH_MS) {
+    touchFlashActive = false;
+    requestUpdate();
+  }
+
+  // Handle screen tap (flash on every registered touch; single-tap starts/stops,
+  // double-tap stops and resets back to preset).
   int touchX = 0;
   int touchY = 0;
   if (mappedInput.wasScreenTapped(touchX, touchY)) {
     if (!HeaderBackTapTarget::contains(touchX, touchY)) {
       haptic_feedback::touchAction();
       if (state == State::Alarm) {
+        touchFlashActive = false;
         dismissAlarm();
         return;
       }
+      touchFlashActive = true;
+      touchFlashStartMs = now;
       if (pendingSingleTap && (now - lastTapMs) <= DOUBLE_TAP_MS) {
         resetToPreset();
         return;
       }
       pendingSingleTap = true;
       lastTapMs = now;
+      requestUpdate();
       return;
     }
   }
 
   if (pendingSingleTap && (now - lastTapMs) > DOUBLE_TAP_MS) {
     pendingSingleTap = false;
+    touchFlashActive = false;
     toggleStartStop();
     return;
   }
@@ -307,7 +320,7 @@ void TimerActivity::render(RenderLock&&) {
     display.setInverted(false);
   }
 
-  const bool invertedFrame = (state == State::Alarm) && alarmInverted;
+  const bool invertedFrame = ((state == State::Alarm) && alarmInverted) || touchFlashActive;
   const bool ink = !invertedFrame;
 
   const auto& metrics = UITheme::getInstance().getMetrics();
@@ -407,7 +420,10 @@ void TimerActivity::render(RenderLock&&) {
     GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
   }
 
-  const auto refreshMode = cleanRefreshPending ? HalDisplay::HALF_REFRESH : HalDisplay::FAST_REFRESH;
-  cleanRefreshPending = false;
+  const auto refreshMode =
+      (!touchFlashActive && cleanRefreshPending) ? HalDisplay::HALF_REFRESH : HalDisplay::FAST_REFRESH;
+  if (!touchFlashActive) {
+    cleanRefreshPending = false;
+  }
   renderer.displayBuffer(refreshMode);
 }
