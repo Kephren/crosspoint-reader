@@ -1,4 +1,4 @@
 [submodule "freeink-sdk"]
 	path = freeink-sdk
 	url = https://github.com/Kephren/freeink-sdk.git
-	branch = picco-aa
+	branch = main
