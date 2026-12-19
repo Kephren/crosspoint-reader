@@ -68,12 +68,12 @@ This fork includes dedicated enhancements tuned for the Boox Picco (and compatib
 
 ### Pre-built Boox Picco Firmware
 
-Download the latest pre-built Boox Picco binary (`crosspoint-<version>-picco-YYYY-MM-DD.bin`, e.g. `crosspoint-2.1.0-picco-2026-12-19.bin`) from [GitHub Releases](https://github.com/Kephren/crosspoint-reader/releases/latest)—no toolchain or submodule build required.
+Download the latest pre-built Boox Picco binary (`crosspoint-<version>-kephren-picco-YYYY-MM-DD.bin`, e.g. `crosspoint-2.1.0-kephren-picco-2026-12-19.bin`) from [GitHub Releases](https://github.com/Kephren/crosspoint-reader/releases/latest)—no toolchain or submodule build required.
 
 Flash it to your Boox Picco (put the device into bootloader mode first) with `esptool`:
 
 ```bash
-sudo esptool --chip esp32s3 --port /dev/ttyACM0 --baud 921600 write-flash 0xE0000 crosspoint-2.1.0-picco-2026-12-19.bin
+sudo esptool --chip esp32s3 --port /dev/ttyACM0 --baud 921600 write-flash 0xE0000 crosspoint-2.1.0-kephren-picco-2026-12-19.bin
 ```
 
 *(Replace `/dev/ttyACM0` with your device's serial port—e.g. `/dev/ttyUSB0` on Linux, `/dev/cu.usbmodem*` on macOS, or `COMx` on Windows.)*

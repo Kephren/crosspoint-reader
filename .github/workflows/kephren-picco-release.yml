@@ -1,0 +1,190 @@
+name: Build Kephren Boox Picco Release
+
+# Builds and publishes a Boox Picco release binary named:
+#   crosspoint-<base_version>-kephren-picco-<YYYY-MM-DD>.bin
+#
+# Trigger either:
+#   1. Manually via Actions -> "Build Kephren Boox Picco Release" -> "Run workflow"
+#   2. By pushing a tag matching: crosspoint-*-kephren-picco-*
+
+on:
+  workflow_dispatch:
+    inputs:
+      date:
+        description: 'Release date (YYYY-MM-DD, leave empty for today UTC)'
+        required: false
+        default: ''
+      prerelease:
+        description: 'Mark GitHub Release as pre-release'
+        type: boolean
+        required: false
+        default: false
+  push:
+    tags:
+      - 'crosspoint-*-kephren-picco-*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release-picco:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository with freeink-sdk fork
+        uses: actions/checkout@v6
+        with:
+          submodules: recursive
+
+      - name: Resolve release tag and firmware version
+        id: meta
+        env:
+          INPUT_DATE: ${{ github.event.inputs.date }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          base_version="$(sed -n 's/^version = //p' platformio.ini | head -n1 | tr -d '\r')"
+          test -n "$base_version"
+
+          if [ "$REF_TYPE" = "tag" ]; then
+            release_tag="$REF_NAME"
+            fw_version="${release_tag#crosspoint-}"
+            release_date="${release_tag##*-picco-}"
+          else
+            release_date="${INPUT_DATE:-$(date -u +%Y-%m-%d)}"
+            if ! [[ "$release_date" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
+              echo "Invalid date '$release_date' (expected YYYY-MM-DD)" >&2
+              exit 1
+            fi
+            fw_version="${base_version}-kephren-picco-${release_date}"
+            release_tag="crosspoint-${fw_version}"
+          fi
+
+          asset_name="${release_tag}.bin"
+          {
+            echo "base_version=${base_version}"
+            echo "release_date=${release_date}"
+            echo "fw_version=${fw_version}"
+            echo "release_tag=${release_tag}"
+            echo "asset_name=${asset_name}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Run fork feature guards
+        run: python3 test/test_fork_features.py
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          version: "latest"
+          enable-cache: false
+
+      - name: Install PlatformIO Core
+        run: |
+          uv pip install --system -U https://github.com/pioarduino/platformio-core/archive/refs/tags/v6.1.19.zip
+          uv pip install --system -U "littlefs-python>=0.16.0" "fatfs-ng>=0.1.14" "pyyaml>=6.0.2" \
+            "rich-click>=1.8.6" "zopfli>=0.2.2" "intelhex>=2.3.0" "rich>=14.0.0" "urllib3<2" \
+            "cryptography>=45.0.3" "certifi>=2025.8.3" "ecdsa>=0.19.1" "bitstring>=4.3.1" \
+            "reedsolo>=1.5.3,<1.8" "esp-idf-size>=2.0.0" "esp-coredump>=1.14.0"
+
+      - name: Pin pioarduino core inside the platform penv
+        run: |
+          set -euo pipefail
+          pio pkg install -e picco-gh_release
+          uv pip install --python ~/.platformio/penv/bin/python "pioarduino==6.1.19"
+          ~/.platformio/penv/bin/pio --version
+
+      - name: Build Boox Picco release firmware
+        env:
+          FW_VERSION: ${{ steps.meta.outputs.fw_version }}
+        run: |
+          set -euo pipefail
+          printf '[crosspoint]\nversion = %s\n' "$FW_VERSION" > platformio.local.ini
+          pio run -e picco-gh_release -j1
+          rm -f platformio.local.ini
+
+      - name: Package release assets
+        id: pkg
+        env:
+          ASSET_NAME: ${{ steps.meta.outputs.asset_name }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp ".pio/build/picco-gh_release/firmware.bin" "dist/${ASSET_NAME}"
+          (cd dist && sha256sum "${ASSET_NAME}" > "${ASSET_NAME}.sha256")
+          python3 scripts/build_release_license.py --env picco-gh_release --output dist/LICENSE
+          sha="$(awk '{print $1}' "dist/${ASSET_NAME}.sha256")"
+          size="$(stat -c '%s' "dist/${ASSET_NAME}")"
+          {
+            echo "sha256=${sha}"
+            echo "size=${size}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: ${{ steps.meta.outputs.release_tag }}
+          path: |
+            dist/${{ steps.meta.outputs.asset_name }}
+            dist/${{ steps.meta.outputs.asset_name }}.sha256
+            dist/LICENSE
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.meta.outputs.release_tag }}
+          BASE_VERSION: ${{ steps.meta.outputs.base_version }}
+          RELEASE_DATE: ${{ steps.meta.outputs.release_date }}
+          ASSET_NAME: ${{ steps.meta.outputs.asset_name }}
+          SHA256: ${{ steps.pkg.outputs.sha256 }}
+          SIZE_BYTES: ${{ steps.pkg.outputs.size }}
+          PRERELEASE: ${{ github.event.inputs.prerelease || 'false' }}
+        run: |
+          set -euo pipefail
+          short_sha="$(git rev-parse --short HEAD)"
+          title="CrossPoint ${BASE_VERSION} (Kephren Boox Picco — ${RELEASE_DATE})"
+          notes_file="$(mktemp)"
+          cat > "$notes_file" <<EOF
+          Custom Boox Picco fork based on CrossPoint \`${BASE_VERSION}\` (commit \`${short_sha}\`).
+
+          ### Highlights
+          - Single-pass non-flicker anti-aliasing across Boox Picco panels (SSD2677 & SSD1677)
+          - Zero-flash inline book graphics with full 4-level grayscale EPUB Image Viewer (1x–5x zoom)
+          - PSRAM surrounding-page pre-render cache & image pre-decoding
+          - Fast single-refresh cached-plane sleep screen
+          - Built-in countdown timer with SD preset persistence
+
+          ### Binary Details
+          - **Asset**: \`${ASSET_NAME}\` (${SIZE_BYTES} bytes)
+          - **SHA-256**: \`${SHA256}\`
+
+          ### Flash to Boox Picco
+          Put the Boox Picco into bootloader mode, then flash at \`0xE0000\`:
+          \`\`\`bash
+          sudo esptool --chip esp32s3 --port /dev/ttyACM0 --baud 921600 write-flash 0xE0000 ${ASSET_NAME}
+          \`\`\`
+          EOF
+
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" \
+              "dist/${ASSET_NAME}" "dist/${ASSET_NAME}.sha256" dist/LICENSE \
+              --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            extra_flags=()
+            if [ "$PRERELEASE" = "true" ]; then
+              extra_flags+=(--prerelease)
+            fi
+            gh release create "$RELEASE_TAG" \
+              "dist/${ASSET_NAME}" "dist/${ASSET_NAME}.sha256" dist/LICENSE \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
+              --title "$title" \
+              --notes-file "$notes_file" \
+              "${extra_flags[@]}"
+          fi
