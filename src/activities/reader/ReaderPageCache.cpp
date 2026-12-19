@@ -68,7 +68,18 @@ void ReaderPageCache::displayPageBase(GfxRenderer& renderer, int& pagesUntilFull
   } else if (combinedGrayscaleBase) {
     ReaderUtils::displayBaseWithRefreshCycle(renderer, pagesUntilFullRefresh);
   } else if (needsAnyGrayscale) {
-    if (cleanImageBasePending || pagesUntilFullRefresh <= 1) {
+    const bool combinedOverlay =
+        !pageHasImages && renderer.grayscaleCapabilities().base == HalDisplay::GrayscaleBase::Combined;
+    if (combinedOverlay) {
+      const auto mode =
+          (cleanImageBasePending || pagesUntilFullRefresh <= 1) ? HalDisplay::HALF_REFRESH : HalDisplay::FAST_REFRESH;
+      renderer.displayGrayscaleBase(mode);
+      if (cleanImageBasePending || pagesUntilFullRefresh <= 1) {
+        pagesUntilFullRefresh = SETTINGS.getRefreshFrequency();
+      } else {
+        pagesUntilFullRefresh--;
+      }
+    } else if (cleanImageBasePending || pagesUntilFullRefresh <= 1) {
       renderer.displayBuffer(HalDisplay::HALF_REFRESH);
       renderer.preconditionGrayscale();
       pagesUntilFullRefresh = SETTINGS.getRefreshFrequency();
