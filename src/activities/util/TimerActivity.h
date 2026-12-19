@@ -9,7 +9,8 @@ class TimerActivity final : public Activity {
 
   static constexpr uint32_t DEFAULT_PRESET_SECONDS = 5 * 60;  // 00:05:00
   static constexpr uint32_t MAX_PRESET_SECONDS = 99u * 3600u + 59u * 60u + 59u;
-  static constexpr unsigned long DOUBLE_TAP_MS = 400;
+  static constexpr unsigned long DOUBLE_TAP_MS = 550;
+  static constexpr unsigned long TOUCH_FLASH_MS = 120;
   static constexpr unsigned long ALARM_FLASH_MS = 750;
 
   State state = State::Stopped;
@@ -21,10 +22,12 @@ class TimerActivity final : public Activity {
 
   bool savedDisplayInverted = false;
   bool alarmInverted = false;
+  bool touchFlashActive = false;
   bool cleanRefreshPending = true;
 
   unsigned long lastTickMs = 0;
   unsigned long lastFlashMs = 0;
+  unsigned long touchFlashStartMs = 0;
   bool pendingSingleTap = false;
   unsigned long lastTapMs = 0;
 

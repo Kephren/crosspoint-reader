@@ -7,7 +7,7 @@ CrossPoint is open-source e-reader firmware - community-built, fully hackable, f
 ### Now running on:
 
 - **ESP32C3-based** Xteink X4 and X3.
-- **ESP32S3-based** Xteink X4Pro and X4Classic, Seeed reTerminal Sticky, M5PaperMono, Metalio E-Ink 4, EEGOREAD A4 and Boox Picco.
+- **ESP32S3-based** Xteink X4Pro and X4Classic, Seeed reTerminal Sticky, M5PaperMono, Metalio E-Ink 4, EEGOREAD A4, Boox Picco and the Waveshare ESP32-S3-ePaper-3.97 dev board.
 - **ESP32C61-based** OnePage Reader
 
 Check [our Devices page](https://crosspointreader.com/devices) for the full list.
@@ -36,6 +36,8 @@ Check [our Devices page](https://crosspointreader.com/devices) for the full list
 
 - **Bluetooth page turners**: pair a remote under Settings → Connectivity → Bluetooth Page Turner. Map short and long presses to page turns, chapter navigation, the reader menu, or clipping selection.
 
+- **Display calibration (EEGO A4)**. Open Settings → Display → Calibrate Display. Keep the reader on while it takes three readings. The screen can fade for about 35 seconds. If calibration fails, the reader keeps the previous setting.
+
 - **USB Drive mode (X4Pro)**: access the SD card as USB mass storage.
 
 - **Library workflow**: indexed title/author search, recently-added and alphabetical views, multilingual grouping, folder browser, recent books, and SD-cache management.
@@ -57,6 +59,52 @@ Check [our Devices page](https://crosspointreader.com/devices) for the full list
 - **Localization**: 34 UI languages and counting, including CJK font fallback and RTL support.
 
 - **SD card plugins**: install plugins for book catalogs, downloads, and tools in the device's web interface. Enable Plugins under Settings → Connectivity to show them on Home. On-device plugins use existing firmware screens and operations. JavaScript runs in a browser on your phone or computer, and its page must stay open while it works. Plugins follow [CrossPoint's reading-focused scope](SCOPE.md#out-of-scope). See the [plugin guide](docs/sd-plugins.md).
+
+---
+
+## Boox Picco & Fork Enhancements
+
+This fork includes dedicated enhancements tuned for the Boox Picco (and compatible FreeInk devices):
+
+### 1. Single-Pass Non-Flicker Anti-Aliasing & Page Buffering (Picco)
+
+<img src="./docs/images/picco-aa-reader.png" alt="Boox Picco Single-Pass Anti-Aliasing Reader" width="260" />
+
+- **Zero-flicker 1-pass AA LUTs**: Custom single-pass combined waveforms across all Boox Picco panel variants (`SSD2677 SE0400NQW47`, `SSD1677 DEPG0397`, `YRD0426`, `OPM040B3`). Gray anti-aliased edge pixels reset to white and develop straight to gray in a single refresh instead of drawing thick black text first and blinking on a second lightening pass.
+- **Surrounding-page buffering**: Pre-decodes next-page images to `.pxc` during idle time (all boards) and pre-renders surrounding pages (`currentPage + 1`, `currentPage - 1`, `currentPage + 2`) into a 4-slot PSRAM cache (`ReaderPageCache`) so forward and backward page turns skip layout, font prewarm, and rasterization.
+- **Controls**: Enabled automatically when **Text Anti-Aliasing** is on (Settings → Text Settings → Anti-Aliasing). Standard reader page-turn buttons and touch zones apply.
+
+### 2. Interactive EPUB Image Viewer
+
+<img src="./docs/images/picco-image-viewer.png" alt="Interactive EPUB Image Viewer" width="260" />
+
+- Inspect illustrations, maps, and diagrams inside any EPUB at full screen with high-resolution `.zpxc` decoding (cached in PSRAM on PSRAM-equipped devices) and a compact bottom bar showing the image title and current zoom level (`1x`–`5x`).
+
+| Action | Control |
+| --- | --- |
+| Open image viewer | **Double-tap** any image on an EPUB page |
+| Zoom in (`1x` → `2x` → `3x` → `4x` → `5x`) | **Page Up** (`NavPrevious`) |
+| Zoom out (`5x` → `4x` → `3x` → `2x` → `1x`) | **Page Down** (`NavNext`) |
+| Pan zoomed image | **Touch & drag** across the screen |
+| Close image viewer | **Double-tap** anywhere on the screen |
+
+### 3. Built-in Countdown Timer
+
+<img src="./docs/images/picco-timer.png" alt="Built-in Countdown Timer" width="260" />
+
+- Accessible from the Home menu (**Timer** row on classic home, or the **clock icon** in the cover-grid tab bar).
+- Displays large high-contrast 7-segment `HH:MM:SS` digits, keeps the display **non-inverted** while stopped or counting down, prevents auto-sleep while active, and **persists your preset on the SD card** (`/.crosspoint/timer.bin`).
+- When the countdown reaches `00:00:00`, the screen flashes between inverted and non-inverted until stopped.
+
+| Action | Control |
+| --- | --- |
+| Select / deselect digit location | **Main / Top button** (short press) |
+| Move between digits (when unselected) | **Up / Down** buttons |
+| Increase / decrease digit value (when selected) | **Up / Down** buttons |
+| Start / pause countdown | **Single-tap** center of screen |
+| Reset timer back to saved preset | **Double-tap** center of screen |
+| Stop `00:00:00` flashing alarm | **Tap** screen or press any button |
+| Return to Home | **Back** button or tap `←` header arrow |
 
 ### Coming soon:
 
@@ -253,7 +301,7 @@ cache. This cache directory exists at `.crosspoint` on the SD card. The structur
 
 ```text
 .crosspoint/
-├── epub_<hash>/         # one directory per book, named by content hash
+├── epub_<hash>_<size>_<mtime>/ # one directory per book path and source identity
 │   ├── progress.bin     # reading position (chapter, page, etc.)
 │   ├── cover.bmp        # generated cover image
 │   ├── book.bin         # metadata: title, author, spine, TOC
@@ -268,7 +316,9 @@ cache. This cache directory exists at `.crosspoint` on the SD card. The structur
 └── recent.json          # recent books list
 ```
 
-Removing `/.crosspoint` clears all cached metadata and forces a full regeneration on next open. Book deletes, overwrites, and moves done through the firmware or web UI clear or re-key matching caches; manual SD-card edits may leave stale cache directories behind.
+CrossPoint 2.0.0 stores bookmarks and clippings outside the book cache, so they stay available after an upgrade. The first time CrossPoint uses a book after upgrading, it moves its older `epub_<hash>` cache to the new size-and-date key and keeps the reading position. Chapter layout is rebuilt once. Replacing a book outside CrossPoint selects a new cache when the file size or modification time changes.
+
+To remove old caches, use **Clear Reading Cache** in reader settings. This clears all saved reading positions, but keeps bookmarks and clippings. Do not delete `/.crosspoint` to clear the cache. That folder also holds bookmarks, clippings, and device settings.
 
 For more details on the internal file structures, see the [file formats document](./docs/file-formats.md).
 

@@ -45,7 +45,12 @@ def main() -> int:
     )
     assert_contains(
         "freeink-sdk/libs/display/FreeInkDisplay/src/lut/Ssd1677Luts.h",
-        ["lut_picco_yrd_opm_text", "0xB0, 0x00, 0x00,"],
+        [
+            "lut_picco_yrd_opm_text",
+            "Row 1 (01) held white = 0x00",
+            "Row 2 (10) gray  = 0xBC",
+            "Row 2 (10) gray  = 0xB0",
+        ],
     )
 
     # 2. Interactive Image Viewer

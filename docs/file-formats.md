@@ -1,6 +1,7 @@
 # File Formats
 
-These formats describe the SD-card cache files under `/.crosspoint/epub_<hash>/`.
+These formats describe the SD-card cache files under
+`/.crosspoint/epub_<hash>_<size>_<mtime>/`.
 All POD fields are written in the ESP32 little-endian representation used by
 `Serialization.h`; strings are length-prefixed UTF-8.
 
@@ -90,11 +91,23 @@ if (parsedSize != fileSize) {
 
 ## `section.bin`
 
-### Version 78
+### Version 82
 
-Version 78 adds `altText` (`String`) to serialized `ImageBlock` records so the
+Version 82 adds `altText` (`String`) to serialized `ImageBlock` records so the
 EPUB image viewer overlay can display the image's `alt`/`title` label (falling
 back to the source filename when empty). Book metadata and saved progress are kept.
+
+### Version 79
+
+Binary layout unchanged from Version 77. Invalidates cached line breaks where closing punctuation followed an explicit hyphen or em dash so those sections re-paginate with the punctuation kept attached.
+
+### Version 78
+
+Words are stored after CSS `text-transform` is applied (uppercase, lowercase or
+capitalize), so a cached page holds the transformed text.
+
+CSS cache version 21 appends a `textTransform` byte to each style, after
+`preserveWhitespace`: 0 none, 1 uppercase, 2 lowercase, 3 capitalize, 4 not declared.
 
 ### Version 77
 
