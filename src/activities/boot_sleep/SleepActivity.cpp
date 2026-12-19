@@ -66,6 +66,109 @@ bool useOriginalCoverThresholds(const GfxRenderer& renderer) {
          SETTINGS.sleepScreenCoverFilter == CrossPointSettings::SLEEP_SCREEN_COVER_FILTER::NO_FILTER;
 }
 
+// Pre-packed 2-plane (LSB + MSB) framebuffer cache for absolute-grayscale sleep
+// images. Avoids re-parsing/dithering the BMP on every sleep: one sequential SD
+// read (~15 ms) directly into the two planes followed by a single e-ink refresh.
+constexpr uint32_t SLEEP_PLANES_MAGIC = 0x504C5343u;  // 'CSLP'
+constexpr uint16_t SLEEP_PLANES_VERSION = 1;
+constexpr uint16_t SLEEP_PLANES_FLAG_ABSOLUTE = 1u << 0;
+
+struct SleepPlanesHeader {
+  uint32_t magic;
+  uint16_t version;
+  uint16_t flags;
+  uint32_t planeBytes;
+  uint32_t reserved;
+};
+static_assert(sizeof(SleepPlanesHeader) == 16, "SleepPlanesHeader layout changed");
+
+// Stage SD transfers through an internal-RAM stack buffer because display
+// framebuffers are PSRAM-backed on ESP32-S3 boards and must not be passed
+// directly to SdFat SPI DMA.
+bool readFileToBufferStaged(HalFile& file, uint8_t* dst, const size_t len) {
+  uint8_t stage[1024];
+  size_t offset = 0;
+  while (offset < len) {
+    const size_t chunk = std::min(sizeof(stage), len - offset);
+    if (file.read(stage, chunk) != static_cast<int>(chunk)) return false;
+    std::memcpy(dst + offset, stage, chunk);
+    offset += chunk;
+  }
+  return true;
+}
+
+bool writeBufferToFileStaged(HalFile& file, const uint8_t* src, const size_t len) {
+  uint8_t stage[1024];
+  size_t offset = 0;
+  while (offset < len) {
+    const size_t chunk = std::min(sizeof(stage), len - offset);
+    std::memcpy(stage, src + offset, chunk);
+    if (file.write(stage, chunk) != chunk) return false;
+    offset += chunk;
+  }
+  return true;
+}
+
+std::string makeSleepPlanesCachePath(const std::string& path, const size_t fileSize, const time_t modTime,
+                                     const GfxRenderer& renderer, const bool crop, const bool thresholds) {
+  const std::string key = path + '|' + std::to_string(fileSize) + '|' + std::to_string(modTime) + '|' +
+                          std::to_string(renderer.getScreenWidth()) + 'x' + std::to_string(renderer.getScreenHeight()) +
+                          '|' + std::to_string(renderer.getBufferSize()) + '|' + (crop ? "c" : "f") + '|' +
+                          std::to_string(SETTINGS.sleepScreenCoverFilter) + '|' +
+                          (thresholds ? std::string("t") + panelGrayLevelsTag() : "nt") + "|abs";
+  return "/.crosspoint/sleep_" + std::to_string(std::hash<std::string>{}(key)) + ".planes";
+}
+
+bool tryRenderCachedSleepPlanes(GfxRenderer& renderer, const std::string& planesPath) {
+  if (planesPath.empty() || !renderer.hasFrameBuffer()) return false;
+  uint8_t* const fb = renderer.getFrameBuffer();
+  const size_t fbSize = renderer.getBufferSize();
+  if (!fb || fbSize == 0) return false;
+
+  HalFile file;
+  if (!Storage.openFileForRead("SLP", planesPath, file)) return false;
+
+  const size_t expectedSize = sizeof(SleepPlanesHeader) + 2u * fbSize;
+  SleepPlanesHeader hdr{};
+  if (file.size() != expectedSize || file.read(&hdr, sizeof(hdr)) != static_cast<int>(sizeof(hdr)) ||
+      hdr.magic != SLEEP_PLANES_MAGIC || hdr.version != SLEEP_PLANES_VERSION ||
+      (hdr.flags & SLEEP_PLANES_FLAG_ABSOLUTE) == 0 || hdr.planeBytes != fbSize) {
+    file.close();
+    Storage.remove(planesPath.c_str());
+    return false;
+  }
+
+  cleanBeforeAbsoluteGray(renderer);
+  if (!renderer.displayGrayscaleBase(sleepGrayscaleMode(renderer))) {
+    file.close();
+    return false;
+  }
+
+  renderer.setRenderMode(GfxRenderer::GRAYSCALE_LSB);
+  if (!readFileToBufferStaged(file, fb, fbSize)) {
+    file.close();
+    Storage.remove(planesPath.c_str());
+    renderer.setRenderMode(GfxRenderer::BW);
+    return false;
+  }
+  renderer.copyGrayscaleLsbBuffers();
+
+  renderer.setRenderMode(GfxRenderer::GRAYSCALE_MSB);
+  if (!readFileToBufferStaged(file, fb, fbSize)) {
+    file.close();
+    Storage.remove(planesPath.c_str());
+    renderer.setRenderMode(GfxRenderer::BW);
+    return false;
+  }
+  file.close();
+  renderer.copyGrayscaleMsbBuffers();
+
+  renderer.displayGrayBuffer();
+  renderer.setRenderMode(GfxRenderer::BW);
+  LOG_DBG("SLP", "Rendered cached sleep planes: %s", planesPath.c_str());
+  return true;
+}
+
 // Kept separate from normal custom sleep sources so alpha-overlay art does not mix with full-screen wallpapers.
 constexpr char TRANSPARENT_SLEEP_ROOT_BMP[] = "/sleep-overlay.bmp";
 constexpr char TRANSPARENT_SLEEP_ROOT_PNG[] = "/sleep-overlay.png";
@@ -732,6 +835,19 @@ void releaseSdFontCachesForDecode(const GfxRenderer& renderer) {
 
 }  // namespace
 
+void SleepActivity::showEnteringSleepPopup() const {
+  if (sleepPopupShown) return;
+  sleepPopupShown = true;
+  // Show popup with reader orientation only when going to sleep from reader
+  if (APP_STATE.lastSleepFromReader) {
+    ReaderUtils::applyOrientation(renderer, SETTINGS.orientation);
+    GUI.drawPopup(renderer, tr(STR_ENTERING_SLEEP));
+    renderer.setOrientation(GfxRenderer::Orientation::Portrait);
+  } else {
+    GUI.drawPopup(renderer, tr(STR_ENTERING_SLEEP));
+  }
+}
+
 void SleepActivity::onEnter() {
   Activity::onEnter();
 
@@ -780,13 +896,13 @@ void SleepActivity::onEnter() {
     return renderTransparentCustomSleepScreen();
   }
 
-  // Show popup with reader orientation only when going to sleep from reader
-  if (APP_STATE.lastSleepFromReader) {
-    ReaderUtils::applyOrientation(renderer, SETTINGS.orientation);
-    GUI.drawPopup(renderer, tr(STR_ENTERING_SLEEP));
-    renderer.setOrientation(GfxRenderer::Orientation::Portrait);
-  } else {
-    GUI.drawPopup(renderer, tr(STR_ENTERING_SLEEP));
+  renderer.setOrientation(GfxRenderer::Orientation::Portrait);
+
+  // On Picco, defer the "Entering Sleep..." popup so cached custom/cover sleep
+  // screens paint directly in one single e-ink refresh without a popup flash.
+  // Slow one-time BMP/cover conversions still trigger showEnteringSleepPopup().
+  if (!BoardConfig::isPicco()) {
+    showEnteringSleepPopup();
   }
   // Under the popup, before the sleep screen replaces it (see above). Quick
   // Resume keeps its frame, so it never measures.
@@ -813,20 +929,32 @@ void SleepActivity::onEnter() {
 bool SleepActivity::renderCustomSleepBmp(const std::string& path) const {
   HalFile file;
   if (!Storage.openFileForRead("SLP", path, file)) return false;
+
+  const bool thresholds = useOriginalCoverThresholds(renderer);
+  const bool crop = SETTINGS.sleepScreenCoverMode == CrossPointSettings::SLEEP_SCREEN_COVER_MODE::CROP;
+  const bool canUsePlanesCache =
+      renderer.grayscaleCapabilities(sleepGrayscaleMode(renderer)).supported() &&
+      SETTINGS.sleepScreenCoverFilter == CrossPointSettings::SLEEP_SCREEN_COVER_FILTER::NO_FILTER;
+  std::string planesCachePath;
+  if (canUsePlanesCache) {
+    planesCachePath = makeSleepPlanesCachePath(path, file.size(), file.modificationTime(), renderer, crop, thresholds);
+    if (tryRenderCachedSleepPlanes(renderer, planesCachePath)) {
+      return true;
+    }
+  }
+
   Bitmap source(file);
   if (source.parseHeaders() != BmpReaderError::Ok) return false;
   LOG_DBG("SLP", "Loading: %s", path.c_str());
 
-  const bool thresholds = useOriginalCoverThresholds(renderer);
   const bool screenReady = source.getWidth() == renderer.getScreenWidth() &&
                            source.getHeight() == renderer.getScreenHeight() && source.hasNativePalette();
   if (screenReady) {
-    renderBitmapSleepScreen(source);
+    renderBitmapSleepScreen(source, false, canUsePlanesCache ? &planesCachePath : nullptr);
     return true;
   }
 
   // Like book covers: scale and dither once into a cached screen-sized BMP, then draw it without dithering.
-  const bool crop = SETTINGS.sleepScreenCoverMode == CrossPointSettings::SLEEP_SCREEN_COVER_MODE::CROP;
   // Same-sized BMPs share a byte count, so the key includes mtime; |n avoids reusing old dithered caches.
   const std::string key = path + '|' + std::to_string(file.size()) + '|' + std::to_string(file.modificationTime()) +
                           '|' + std::to_string(renderer.getScreenWidth()) + 'x' +
@@ -835,6 +963,7 @@ bool SleepActivity::renderCustomSleepBmp(const std::string& path) const {
                           (source.hasNativePalette() ? "|n" : "");
   const std::string cachePath = "/.crosspoint/sleep_" + std::to_string(std::hash<std::string>{}(key)) + ".bmp";
   if (!Storage.exists(cachePath.c_str())) {
+    showEnteringSleepPopup();
     const std::string tmpPath = cachePath + ".tmp";
     HalFile out;
     bool ok = Storage.openFileForWrite("SLP", tmpPath, out) &&
@@ -847,7 +976,7 @@ bool SleepActivity::renderCustomSleepBmp(const std::string& path) const {
   if (Storage.openFileForRead("SLP", cachePath, cached)) {
     Bitmap bitmap(cached);
     if (bitmap.parseHeaders() == BmpReaderError::Ok) {
-      renderBitmapSleepScreen(bitmap);
+      renderBitmapSleepScreen(bitmap, false, canUsePlanesCache ? &planesCachePath : nullptr);
       return true;
     }
     cached.close();
@@ -857,7 +986,7 @@ bool SleepActivity::renderCustomSleepBmp(const std::string& path) const {
 
   Bitmap bitmap(file, true, thresholds);
   if (bitmap.parseHeaders() != BmpReaderError::Ok) return false;
-  renderBitmapSleepScreen(bitmap);
+  renderBitmapSleepScreen(bitmap, false, canUsePlanesCache ? &planesCachePath : nullptr);
   return true;
 }
 
@@ -868,7 +997,6 @@ void SleepActivity::renderCustomSleepScreen() const {
   std::string selectedPath;
   selectRandomSleepFile("/.sleep", "/sleep", SleepRecentKind::Standard, selectedPath);
   if (!selectedPath.empty()) {
-    delay(100);
     if (renderCustomSleepBmp(selectedPath)) return;
   }
 
@@ -879,7 +1007,7 @@ void SleepActivity::renderCustomSleepScreen() const {
 // the multi-flash GC waveform (0xF7) that FULL_REFRESH selects (#2471's blinking
 // complaint), except on Metalio.
 void SleepActivity::renderDefaultSleepScreen() const {
-  if (SETTINGS.sleepScreen != CrossPointSettings::SLEEP_SCREEN_MODE::TRANSPARENT_CUSTOM &&
+  if (!BoardConfig::isPicco() && SETTINGS.sleepScreen != CrossPointSettings::SLEEP_SCREEN_MODE::TRANSPARENT_CUSTOM &&
       SETTINGS.sleepScreen != CrossPointSettings::SLEEP_SCREEN_MODE::COVER_TRANSPARENT) {
     renderBlankSleepScreen();
   }
@@ -900,7 +1028,8 @@ void SleepActivity::renderDefaultSleepScreen() const {
   renderer.displayBuffer(kSleepClean);
 }
 
-void SleepActivity::renderBitmapSleepScreen(const Bitmap& bitmap, const bool preserveBackground) const {
+void SleepActivity::renderBitmapSleepScreen(const Bitmap& bitmap, const bool preserveBackground,
+                                            const std::string* planesCachePath) const {
   const auto pageWidth = renderer.getScreenWidth();
   const auto pageHeight = renderer.getScreenHeight();
   const auto placement = calculateBitmapPlacement(bitmap.getWidth(), bitmap.getHeight(), renderer);
@@ -911,39 +1040,51 @@ void SleepActivity::renderBitmapSleepScreen(const Bitmap& bitmap, const bool pre
 
   LOG_DBG("SLP", "bitmap %d x %d, screen %d x %d", bitmap.getWidth(), bitmap.getHeight(), pageWidth, pageHeight);
   LOG_DBG("SLP", "drawing to %d x %d", x, y);
-  if (!preserveBackground) {
-    // Keep the popup visible through cover generation, then clean to white to prevent ghosting.
-    if (SETTINGS.sleepScreen != CrossPointSettings::SLEEP_SCREEN_MODE::COVER_TRANSPARENT) {
-      renderBlankSleepScreen();
-    }
-    renderer.clearScreen();
-  }
 
   const bool hasGreyscale = (bitmap.hasGreyscale() || (preserveBackground && overlayGrayCover)) &&
                             (preserveBackground || SETTINGS.sleepScreenCoverFilter ==
                                                        CrossPointSettings::SLEEP_SCREEN_COVER_FILTER::NO_FILTER);
-
-  if (!renderer.drawBitmap(bitmap, x, y, pageWidth, pageHeight, cropX, cropY, preserveBackground)) {
-    renderer.displayBuffer(kSleepClean);
-    return;
-  }
-
-  if (!preserveBackground &&
-      SETTINGS.sleepScreenCoverFilter == CrossPointSettings::SLEEP_SCREEN_COVER_FILTER::INVERTED_BLACK_AND_WHITE) {
-    renderer.invertScreen();
-  }
-
-  // Cover + Transparent: the B/W cover is the overlay's background; the overlay renderers redraw its gray planes.
-  if (overlayCover == &bitmap) {
-    if (hasGreyscale && renderer.grayscaleCapabilities(sleepGrayscaleMode(renderer)).supported()) {
-      overlayGrayCover = &bitmap;
-    }
-    renderTransparentCustomSleepScreen();
-    overlayGrayCover = nullptr;
-    return;
-  }
-
   const bool absolute = hasGreyscale && renderer.grayscaleCapabilities(sleepGrayscaleMode(renderer)).supported();
+  const bool isOverlayCover = (overlayCover == &bitmap);
+
+  // Picco's absolute grayscale and HALF_REFRESH waveforms self-clean in a single
+  // pass, so skip the redundant blank HALF_REFRESH flash on Picco.
+  if (!preserveBackground && !BoardConfig::isPicco()) {
+    // Keep the popup visible through cover generation, then clean to white to prevent ghosting.
+    if (SETTINGS.sleepScreen != CrossPointSettings::SLEEP_SCREEN_MODE::COVER_TRANSPARENT) {
+      renderBlankSleepScreen();
+    }
+  }
+
+  // In full-screen absolute grayscale mode, displayGrayscaleBase(Absolute) does
+  // not present the B/W framebuffer—the LSB/MSB passes supply every pixel—so
+  // skip the wasted Pass 1 BMP read/decode entirely.
+  const bool skipBwPass = !preserveBackground && !isOverlayCover && absolute;
+  if (!skipBwPass) {
+    if (!preserveBackground) {
+      renderer.clearScreen();
+    }
+    if (!renderer.drawBitmap(bitmap, x, y, pageWidth, pageHeight, cropX, cropY, preserveBackground)) {
+      renderer.displayBuffer(kSleepClean);
+      return;
+    }
+
+    if (!preserveBackground &&
+        SETTINGS.sleepScreenCoverFilter == CrossPointSettings::SLEEP_SCREEN_COVER_FILTER::INVERTED_BLACK_AND_WHITE) {
+      renderer.invertScreen();
+    }
+
+    // Cover + Transparent: the B/W cover is the overlay's background; the overlay renderers redraw its gray planes.
+    if (isOverlayCover) {
+      if (hasGreyscale && renderer.grayscaleCapabilities(sleepGrayscaleMode(renderer)).supported()) {
+        overlayGrayCover = &bitmap;
+      }
+      renderTransparentCustomSleepScreen();
+      overlayGrayCover = nullptr;
+      return;
+    }
+  }
+
   const BwFrameKeeper bwFrame(renderer, hasGreyscale && !absolute);
   if (!bwFrame.ready()) {
     renderer.displayBuffer(kSleepClean);
@@ -967,6 +1108,23 @@ void SleepActivity::renderBitmapSleepScreen(const Bitmap& bitmap, const bool pre
   }
 
   if (hasGreyscale) {
+    HalFile planesOut;
+    std::string planesTmpPath;
+    bool savingPlanes = false;
+    if (skipBwPass && planesCachePath && !planesCachePath->empty() && renderer.hasFrameBuffer() &&
+        renderer.getBufferSize() > 0) {
+      planesTmpPath = *planesCachePath + ".tmp";
+      const SleepPlanesHeader hdr{SLEEP_PLANES_MAGIC, SLEEP_PLANES_VERSION, SLEEP_PLANES_FLAG_ABSOLUTE,
+                                  static_cast<uint32_t>(renderer.getBufferSize()), 0};
+      if (Storage.openFileForWrite("SLP", planesTmpPath, planesOut) &&
+          planesOut.write(&hdr, sizeof(hdr)) == sizeof(hdr)) {
+        savingPlanes = true;
+      } else {
+        if (planesOut.isOpen()) planesOut.close();
+        Storage.remove(planesTmpPath.c_str());
+      }
+    }
+
     bool ready = true;
     for (const auto plane : {GfxRenderer::GRAYSCALE_LSB, GfxRenderer::GRAYSCALE_MSB}) {
       if (bitmap.rewindToData() != BmpReaderError::Ok) {
@@ -986,11 +1144,24 @@ void SleepActivity::renderBitmapSleepScreen(const Bitmap& bitmap, const bool pre
         ready = false;
         break;
       }
+      if (savingPlanes && !writeBufferToFileStaged(planesOut, renderer.getFrameBuffer(), renderer.getBufferSize())) {
+        savingPlanes = false;
+      }
       if (plane == GfxRenderer::GRAYSCALE_LSB)
         renderer.copyGrayscaleLsbBuffers();
       else
         renderer.copyGrayscaleMsbBuffers();
     }
+
+    if (planesOut.isOpen()) {
+      const bool closedOk = planesOut.close();
+      if (ready && savingPlanes && closedOk && Storage.rename(planesTmpPath.c_str(), planesCachePath->c_str())) {
+        LOG_DBG("SLP", "Saved sleep planes cache: %s", planesCachePath->c_str());
+      } else {
+        Storage.remove(planesTmpPath.c_str());
+      }
+    }
+
     if (ready)
       renderer.displayGrayBuffer();
     else
@@ -1133,6 +1304,9 @@ void SleepActivity::renderCoverSleepScreen() const {
       return (this->*renderNoCoverSleepScreen)();
     }
 
+    if (!Storage.exists(lastXtc.getCoverBmpPath().c_str())) {
+      showEnteringSleepPopup();
+    }
     if (!lastXtc.generateCoverBmp()) {
       LOG_ERR("SLP", "Failed to generate XTC cover bmp");
       return (this->*renderNoCoverSleepScreen)();
@@ -1148,6 +1322,9 @@ void SleepActivity::renderCoverSleepScreen() const {
       return (this->*renderNoCoverSleepScreen)();
     }
 
+    if (!Storage.exists(lastEpub.getCoverBmpPath(cropped, originalThresholds).c_str())) {
+      showEnteringSleepPopup();
+    }
     if (!lastEpub.generateCoverBmp(cropped, originalThresholds)) {
       LOG_ERR("SLP", "Failed to generate cover bmp");
       return (this->*renderNoCoverSleepScreen)();
@@ -1160,11 +1337,23 @@ void SleepActivity::renderCoverSleepScreen() const {
 
   HalFile file;
   if (Storage.openFileForRead("SLP", coverBmpPath, file)) {
+    const bool canUsePlanesCache =
+        !withOverlay && renderer.grayscaleCapabilities(sleepGrayscaleMode(renderer)).supported() &&
+        SETTINGS.sleepScreenCoverFilter == CrossPointSettings::SLEEP_SCREEN_COVER_FILTER::NO_FILTER;
+    std::string planesCachePath;
+    if (canUsePlanesCache) {
+      planesCachePath = makeSleepPlanesCachePath(coverBmpPath, file.size(), file.modificationTime(), renderer, cropped,
+                                                 originalThresholds);
+      if (tryRenderCachedSleepPlanes(renderer, planesCachePath)) {
+        return;
+      }
+    }
+
     Bitmap bitmap(file);
     if (bitmap.parseHeaders() == BmpReaderError::Ok) {
       LOG_DBG("SLP", "Rendering sleep cover: %s", coverBmpPath.c_str());
       if (withOverlay) overlayCover = &bitmap;
-      renderBitmapSleepScreen(bitmap);
+      renderBitmapSleepScreen(bitmap, false, canUsePlanesCache ? &planesCachePath : nullptr);
       overlayCover = nullptr;
       return;
     }

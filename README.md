@@ -66,12 +66,26 @@ Check [our Devices page](https://crosspointreader.com/devices) for the full list
 
 This fork includes dedicated enhancements tuned for the Boox Picco (and compatible FreeInk devices):
 
-### 1. Single-Pass Non-Flicker Anti-Aliasing & Page Buffering (Picco)
+### Pre-built Boox Picco Firmware
+
+Download the latest pre-built Boox Picco binary (`crosspoint-<version>-picco-YYYY-MM-DD.bin`, e.g. `crosspoint-2.1.0-picco-2026-12-19.bin`) from [GitHub Releases](https://github.com/Kephren/crosspoint-reader/releases/latest)—no toolchain or submodule build required.
+
+Flash it to your Boox Picco (put the device into bootloader mode first) with `esptool`:
+
+```bash
+sudo esptool --chip esp32s3 --port /dev/ttyACM0 --baud 921600 write-flash 0xE0000 crosspoint-2.1.0-picco-2026-12-19.bin
+```
+
+*(Replace `/dev/ttyACM0` with your device's serial port—e.g. `/dev/ttyUSB0` on Linux, `/dev/cu.usbmodem*` on macOS, or `COMx` on Windows.)*
+
+### 1. Single-Pass Non-Flicker Anti-Aliasing, Page Buffering & Fast Sleep (Picco)
 
 <img src="./docs/images/picco-aa-reader.png" alt="Boox Picco Single-Pass Anti-Aliasing Reader" width="260" />
 
 - **Zero-flicker 1-pass AA LUTs**: Custom single-pass combined waveforms across all Boox Picco panel variants (`SSD2677 SE0400NQW47`, `SSD1677 DEPG0397`, `YRD0426`, `OPM040B3`). Gray anti-aliased edge pixels reset to white and develop straight to gray in a single refresh instead of drawing thick black text first and blinking on a second lightening pass.
+- **Zero-flash inline book graphics**: Book pages with embedded illustrations render through the same 1-pass non-flicker pipeline so turning onto and off graphic pages never triggers a full-screen GC flash. Double-tap any image to inspect it in full 4-level grayscale in the Image Viewer.
 - **Surrounding-page buffering**: Pre-decodes next-page images to `.pxc` during idle time (all boards) and pre-renders surrounding pages (`currentPage + 1`, `currentPage - 1`, `currentPage + 2`) into a 4-slot PSRAM cache (`ReaderPageCache`) so forward and backward page turns skip layout, font prewarm, and rasterization.
+- **Fast single-refresh sleep screen**: Caches display-native 2-plane (`LSB` + `MSB`) custom/cover sleep images to `/.crosspoint/sleep_<hash>.planes` and skips redundant popup/blank refreshes on Picco so sleeping paints directly in one single refresh.
 - **Controls**: Enabled automatically when **Text Anti-Aliasing** is on (Settings → Text Settings → Anti-Aliasing). Standard reader page-turn buttons and touch zones apply.
 
 ### 2. Interactive EPUB Image Viewer

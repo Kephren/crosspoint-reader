@@ -62,14 +62,16 @@ void ReaderPageCache::displayPageBase(GfxRenderer& renderer, int& pagesUntilFull
     }
     LOG_DBG("ERS", "Image page: absolute grayscale waveform");
     pagesUntilFullRefresh = 1;
-  } else if (pageHasImages && !combinedGrayscaleBase) {
+  } else if (pageHasImages && !combinedGrayscaleBase &&
+             !(BoardConfig::isPicco() &&
+               renderer.grayscaleCapabilities().base == HalDisplay::GrayscaleBase::Combined)) {
     renderer.displayBuffer(cleanImageBasePending ? HalDisplay::HALF_REFRESH : HalDisplay::FAST_REFRESH);
     pagesUntilFullRefresh = 1;
   } else if (combinedGrayscaleBase) {
     ReaderUtils::displayBaseWithRefreshCycle(renderer, pagesUntilFullRefresh);
   } else if (needsAnyGrayscale) {
-    const bool combinedOverlay =
-        !pageHasImages && renderer.grayscaleCapabilities().base == HalDisplay::GrayscaleBase::Combined;
+    const bool combinedOverlay = (!pageHasImages || BoardConfig::isPicco()) &&
+                                 renderer.grayscaleCapabilities().base == HalDisplay::GrayscaleBase::Combined;
     if (combinedOverlay) {
       const auto mode =
           (cleanImageBasePending || pagesUntilFullRefresh <= 1) ? HalDisplay::HALF_REFRESH : HalDisplay::FAST_REFRESH;
@@ -158,10 +160,13 @@ bool ReaderPageCache::preRender(GfxRenderer& renderer, HalGPIO& gpio, Section& s
   const bool pageHasImages = imageGrayscale && page->hasImages();
   const bool needsTextGrayscale = SETTINGS.textAntiAliasing;
   const bool needsAnyGrayscale = needsTextGrayscale || pageHasImages;
-  const bool absoluteImageGrayscale =
-      pageHasImages && !gpio.deviceIsX3() &&
-      (display.getController() == HalDisplay::Controller::UC8279 || BoardConfig::isPicco()) &&
-      renderer.grayscaleCapabilities(HalDisplay::GrayscaleMode::Absolute).supported();
+  // Picco renders inline book graphics through its single-pass non-flicker
+  // combined overlay (_textAa) so turning onto and off graphic pages never
+  // triggers a full-screen GC flash. Tapping an image opens the dedicated
+  // Image Viewer in full 4-level grayscale.
+  const bool absoluteImageGrayscale = pageHasImages && !gpio.deviceIsX3() &&
+                                      display.getController() == HalDisplay::Controller::UC8279 &&
+                                      renderer.grayscaleCapabilities(HalDisplay::GrayscaleMode::Absolute).supported();
 
   if (needsAnyGrayscale) {
     if (!slot.lsbBuffer) slot.lsbBuffer = HalMemory::allocatePsram(fbSize);
@@ -266,7 +271,8 @@ bool ReaderPageCache::displayCached(GfxRenderer& renderer, const PreRenderedPage
   const auto grayscale = renderer.grayscaleCapabilities(absoluteImageGrayscale ? HalDisplay::GrayscaleMode::Absolute
                                                                                : HalDisplay::GrayscaleMode::Overlay);
   const bool tiledGrayscale = needsAnyGrayscale && grayscale.stripUploads;
-  const bool combinedGrayscaleBase = tiledGrayscale && (!pageHasImages || BoardConfig::isEegoA4()) &&
+  const bool combinedGrayscaleBase = tiledGrayscale &&
+                                     (!pageHasImages || BoardConfig::isEegoA4() || BoardConfig::isPicco()) &&
                                      grayscale.base == HalDisplay::GrayscaleBase::Combined;
   const bool overlapRefresh = tiledGrayscale && grayscale.asyncBase && !pageHasImages;
 
